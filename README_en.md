@@ -81,6 +81,12 @@
 
 [Link](docs/docker_en.md)
 
+#### aTrust native-client identity (reverse-engineering notes)
+
+How the gateway tells the native client from the web portal, the `x-sdp-env` encryption, and the recovered AES key derivation:
+
+[Link](docs/atrust-device-protocol.md)
+
 ### Warning
 
 1. When using other proxy tools with TUN mode enabled and zju-connect as a downstream proxy, please be sure to provide the correct network diversion rules, refer to [this issue](https://github.com/Mythologyli/zju-connect/issues/57)

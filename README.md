@@ -86,6 +86,12 @@
 
 [链接](docs/docker.md)
 
+#### aTrust 设备客户端身份（逆向记录）
+
+关于 `x-sdp-env` 的加密算法、AES 密钥派生公式，以及网关如何区分「原生客户端」与「网页版」的完整分析：
+
+[链接](docs/atrust-device-protocol.md)
+
 ### 警告
 
 1. 当使用其他开启了 TUN 模式的代理工具，同时配合 zju-connect 作为下游代理时，请注意务必提供正确的分流规则，参考[此 issue](https://github.com/Mythologyli/zju-connect/issues/57)
