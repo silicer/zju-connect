@@ -16,19 +16,52 @@ import (
 
 	"github.com/mythologyli/zju-connect/client"
 	"github.com/mythologyli/zju-connect/client/atrust/auth"
+	"github.com/mythologyli/zju-connect/client/authchallenge"
 	"github.com/mythologyli/zju-connect/internal/ipresource"
 	"github.com/mythologyli/zju-connect/internal/keylog"
-	"github.com/mythologyli/zju-connect/internal/underlay"
 	"github.com/mythologyli/zju-connect/log"
+	"github.com/mythologyli/zju-connect/underlay"
 	"inet.af/netaddr"
 )
+
+type SessionOptions struct {
+	Username     string
+	SID          string
+	DeviceID     string
+	MACAddresses []string
+	SignKey      string
+}
+
+type ClientOptions struct {
+	Session         SessionOptions
+	UnderlayDialer  client.UnderlayDialer
+	TLSKeyLogWriter io.Writer
+}
+
+type SetupOptions struct {
+	ServerAddress            string
+	ServerPort               int
+	LoginMethod              auth.LoginMethod
+	TOTPSecret               string
+	ClientData               []byte
+	ResourceData             []byte
+	BestNodesRefreshInterval time.Duration
+	ChallengeHandler         authchallenge.Handler
+	SessionRefreshInterval   time.Duration
+	SaveClientData           func([]byte) error
+}
 
 type Client struct {
 	Username     string
 	SID          string
 	DeviceID     string
+	MACAddresses []string
 	ConnectionID string
 	SignKey      string
+
+	sessionMu   sync.RWMutex
+	sessionErr  error
+	refreshDone chan struct{}
 
 	serverAddress   string
 	ipResources     []client.IPResource
@@ -56,28 +89,36 @@ type Client struct {
 	lifecycleCtx     context.Context
 	lifecycleCancel  context.CancelFunc
 	closeOnce        sync.Once
-	underlayDialer   *underlay.Dialer
+	underlayDialer   client.UnderlayDialer
 	tlsKeyLogWriter  io.Writer
 	tcpTunnelZeroRTT bool
 }
 
-func NewClient(username, sid, deviceID, signKey string, underlayDialer *underlay.Dialer, tlsKeyLogWriter io.Writer) *Client {
+func NewClient(options ClientOptions) *Client {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	return &Client{
-		Username:        username,
-		SID:             sid,
-		DeviceID:        deviceID,
-		SignKey:         signKey,
-		underlayDialer:  underlayDialer,
-		tlsKeyLogWriter: tlsKeyLogWriter,
+		Username:        options.Session.Username,
+		SID:             options.Session.SID,
+		DeviceID:        options.Session.DeviceID,
+		MACAddresses:    options.Session.MACAddresses,
+		SignKey:         options.Session.SignKey,
+		underlayDialer:  options.UnderlayDialer,
+		tlsKeyLogWriter: options.TLSKeyLogWriter,
 		lifecycleCtx:    lifecycleCtx,
 		lifecycleCancel: lifecycleCancel,
 	}
 }
 
+func (c *Client) canResume(resourceData []byte) bool {
+	return c.SID != "" && c.DeviceID != "" && resourceData != nil
+}
+
 func (c *Client) Close() {
 	c.closeOnce.Do(func() {
 		c.lifecycleCancel()
+		if c.refreshDone != nil {
+			<-c.refreshDone
+		}
 		c.l3TunnelMu.Lock()
 		tunnel := c.l3Tunnel
 		c.l3TunnelMu.Unlock()
@@ -230,6 +271,9 @@ func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted b
 	if clientAuthData.DeviceID == "" {
 		clientAuthData.DeviceID = strings.ToLower(randHex(32))
 	}
+	if len(clientAuthData.MACAddresses) == 0 {
+		clientAuthData.MACAddresses = []string{randMACAddress()}
+	}
 
 	var serverHost string
 	if serverPort == 443 {
@@ -256,8 +300,9 @@ func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted b
 	sess := auth.NewSession(serverHost, tlsKeyLogWriter, dialer.DialContext)
 
 	if _, err := sess.Login(nil, auth.LoginOptions{
-		DeviceID: clientAuthData.DeviceID,
-		Cookies:  clientAuthData.Cookies,
+		DeviceID:     clientAuthData.DeviceID,
+		MACAddresses: clientAuthData.MACAddresses,
+		Cookies:      clientAuthData.Cookies,
 	}); err != nil {
 		return err
 	}
@@ -281,15 +326,26 @@ func SetTrusted(serverAddress string, serverPort int, authData []byte, trusted b
 	}
 }
 
-func (c *Client) Setup(serverAddress string, serverPort int, username, password, phone, loginDomain, authType, graphCodeFile, casTicket, oauth2Code, totpSecret string, authData, resourceData []byte, updateBestNodesInterval int) ([]byte, error) {
+func (c *Client) Setup(options SetupOptions) ([]byte, error) {
+	return c.SetupContext(context.Background(), options)
+}
+
+func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte, error) {
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	defer cancelSetup()
+	stopLifecycleCancellation := context.AfterFunc(c.lifecycleCtx, cancelSetup)
+	defer stopLifecycleCancellation()
+	if err := setupCtx.Err(); err != nil {
+		return nil, err
+	}
 	if c.underlayDialer == nil {
 		return nil, errors.New("underlay dialer is required")
 	}
-	c.serverAddress = serverAddress
+	c.serverAddress = options.ServerAddress
 
 	var clientAuthData auth.ClientAuthData
-	if authData != nil {
-		if err := json.Unmarshal(authData, &clientAuthData); err != nil {
+	if options.ClientData != nil {
+		if err := json.Unmarshal(options.ClientData, &clientAuthData); err != nil {
 			log.Println("Error parsing client data:", err)
 			return nil, err
 		}
@@ -298,14 +354,17 @@ func (c *Client) Setup(serverAddress string, serverPort int, username, password,
 	if clientAuthData.DeviceID == "" && c.DeviceID != "" {
 		clientAuthData.DeviceID = c.DeviceID
 	}
+	if len(clientAuthData.MACAddresses) == 0 && len(c.MACAddresses) > 0 {
+		clientAuthData.MACAddresses = c.MACAddresses
+	}
 
 	var authServerHost string
-	if serverPort == 443 {
-		authServerHost = serverAddress
+	if options.ServerPort == 443 {
+		authServerHost = options.ServerAddress
 	} else {
-		authServerHost = fmt.Sprintf("%s:%d", serverAddress, serverPort)
+		authServerHost = fmt.Sprintf("%s:%d", options.ServerAddress, options.ServerPort)
 	}
-	sess := auth.NewSession(authServerHost, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
+	sess := auth.NewSessionContext(setupCtx, authServerHost, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
 	serverVersionInfo, err := resolveServerVersionInfo(clientAuthData.ServerVersionInfo, serverVersionInfo, manifestErr)
 	if err != nil {
@@ -322,13 +381,15 @@ func (c *Client) Setup(serverAddress string, serverPort int, username, password,
 	c.tcpTunnelZeroRTT = parsedServerVersion.TCPTunnelZeroRTT()
 	log.Printf("aTrust TCP tunnel zero-RTT: %t", c.tcpTunnelZeroRTT)
 
-	if c.SID != "" && c.DeviceID != "" && resourceData != nil {
+	resourceData := options.ResourceData
+	if c.canResume(resourceData) {
 		log.Println("Skipping login")
 
 		c.ConnectionID = buildConnectionID(c.DeviceID)
 		if c.SignKey == "" {
 			c.SignKey = randHex(64)
 		}
+		sess.Restore(c.DeviceID, c.SID, clientAuthData.Cookies)
 	} else {
 		if clientAuthData.DeviceID == "" {
 			clientAuthData.DeviceID = strings.ToLower(randHex(32))
@@ -336,59 +397,27 @@ func (c *Client) Setup(serverAddress string, serverPort int, username, password,
 		c.DeviceID = clientAuthData.DeviceID
 		c.ConnectionID = buildConnectionID(c.DeviceID)
 		c.SignKey = randHex(64)
-
-		if authType == "" {
-			if username != "" && password != "" {
-				authType = "auth/psw"
-			} else if phone != "" {
-				authType = "auth/smsCheckCode"
-			}
+		if len(clientAuthData.MACAddresses) == 0 {
+			clientAuthData.MACAddresses = []string{randMACAddress()}
 		}
+		c.MACAddresses = clientAuthData.MACAddresses
 
-		var err error
-		var loginMethod auth.LoginMethod
-		switch authType {
-		case "auth/psw":
-			loginMethod = auth.PasswordLogin{
-				Username:      username,
-				Password:      password,
-				Domain:        loginDomain,
-				GraphCodeFile: graphCodeFile,
-			}
-		case "auth/cas":
-			loginMethod = auth.CASLogin{
-				Domain: loginDomain,
-				Ticket: casTicket,
-			}
-		case "auth/httpsOauth2":
-			loginMethod = auth.HTTPSOauth2Login{
-				Domain: loginDomain,
-				Code:   oauth2Code,
-			}
-		case "auth/smsCheckCode":
-			loginMethod = auth.SMSLogin{
-				Phone:         phone,
-				Domain:        loginDomain,
-				GraphCodeFile: graphCodeFile,
-			}
-		case "":
+		if options.LoginMethod == nil {
 			log.Println("No auth type specified, trying to skip auth")
-		default:
-			return nil, fmt.Errorf("unsupported auth type: %s", authType)
 		}
 
-		loginResult, err := sess.Login(loginMethod, auth.LoginOptions{
-			DeviceID:   c.DeviceID,
-			Cookies:    clientAuthData.Cookies,
-			TOTPSecret: totpSecret,
+		loginResult, err := sess.Login(options.LoginMethod, auth.LoginOptions{
+			DeviceID:         c.DeviceID,
+			MACAddresses:     c.MACAddresses,
+			Cookies:          clientAuthData.Cookies,
+			TOTPSecret:       options.TOTPSecret,
+			ChallengeHandler: options.ChallengeHandler,
 		})
 		if err != nil {
 			log.Println("Login error:", err)
 			return nil, err
 		}
 		c.Username = loginResult.Username
-		c.SID = loginResult.SID
-		clientAuthData.Cookies = loginResult.Cookies
 
 		resourceData, err = sess.ClientResource()
 		if err != nil {
@@ -397,7 +426,14 @@ func (c *Client) Setup(serverAddress string, serverPort int, username, password,
 		}
 
 	}
-	authData, err = json.Marshal(clientAuthData)
+	snapshot, err := sess.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	c.setSessionSID(snapshot.SID, nil)
+	clientAuthData.DeviceID = c.DeviceID
+	clientAuthData.Cookies = snapshot.Cookies
+	authData, err := json.Marshal(clientAuthData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal client data: %w", err)
 	}
@@ -409,14 +445,20 @@ func (c *Client) Setup(serverAddress string, serverPort int, username, password,
 
 	log.DebugPrintf("SID: %s, DeviceID: %s, ConnectionID: %s, SignKey: %s", c.SID, c.DeviceID, c.ConnectionID, c.SignKey)
 
-	c.BestNodes = getBestNodes(c.NodeGroups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
+	c.BestNodes = getBestNodes(setupCtx, c.NodeGroups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
+	if err := setupCtx.Err(); err != nil {
+		return nil, err
+	}
 
-	err = c.getIP()
+	err = c.getIP(setupCtx)
 	if err != nil {
 		return nil, err
 	}
 	c.underlayDialer.ExcludeIP(c.ip)
 
+	if err := setupCtx.Err(); err != nil {
+		return nil, err
+	}
 	l3Tunnel, err := NewL3Tunnel(c)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create L3 tunnel: %v", err)
@@ -424,9 +466,17 @@ func (c *Client) Setup(serverAddress string, serverPort int, username, password,
 	c.l3TunnelMu.Lock()
 	c.l3Tunnel = l3Tunnel
 	c.l3TunnelMu.Unlock()
+	if options.SaveClientData != nil {
+		if err := options.SaveClientData(authData); err != nil {
+			return nil, fmt.Errorf("failed to save client data: %w", err)
+		}
+	}
+	if options.SessionRefreshInterval > 0 {
+		c.startSessionRefresh(sess.Refresh, clientAuthData, options.SaveClientData, options.SessionRefreshInterval)
+	}
 
-	if updateBestNodesInterval > 0 {
-		go c.updateBestNodes(c.lifecycleCtx, updateBestNodesInterval)
+	if options.BestNodesRefreshInterval > 0 {
+		go c.updateBestNodes(c.lifecycleCtx, options.BestNodesRefreshInterval)
 	}
 
 	return authData, nil
@@ -453,4 +503,13 @@ func resolveServerVersionInfo(cached, fetched []byte, fetchErr error) ([]byte, e
 func buildConnectionID(deviceID string) string {
 	sum := md5.Sum([]byte(deviceID))
 	return fmt.Sprintf("%X-%d", sum, time.Now().UnixMicro())
+}
+
+func randMACAddress() string {
+	mac := make([]byte, 6)
+	if _, err := rand.Read(mac); err != nil {
+		panic(err)
+	}
+	mac[0] = mac[0]&0xfe | 0x02 // locally administered, unicast
+	return net.HardwareAddr(mac).String()
 }

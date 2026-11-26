@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -139,16 +140,24 @@ func writeTCPTunnelInitialMessages(writer io.Writer, initMsg, destMsg []byte) er
 	return nil
 }
 
-func encodeTCPTunnelDestination(destIP net.IP, port int, zeroRTT bool) ([]byte, error) {
-	ipv4 := destIP.To4()
-	if ipv4 == nil {
-		return nil, fmt.Errorf("invalid IPv4 address")
-	}
+func encodeTCPTunnelDestination(host string, port int, zeroRTT bool) ([]byte, error) {
 	rsv := byte(0)
 	if zeroRTT {
 		rsv = 1
 	}
-	msg := append([]byte{0x05, 0x01, rsv, 0x01}, ipv4...)
+	msg := []byte{0x05, 0x01, rsv}
+	if ip := net.ParseIP(host); ip != nil {
+		if ipv4 := ip.To4(); ipv4 != nil {
+			msg = append(msg, 0x01)
+			msg = append(msg, ipv4...)
+		} else {
+			msg = append(msg, 0x04)
+			msg = append(msg, ip.To16()...)
+		}
+	} else {
+		msg = append(msg, 0x03, byte(len(host)))
+		msg = append(msg, host...)
+	}
 	return binary.BigEndian.AppendUint16(msg, uint16(port)), nil
 }
 
@@ -158,6 +167,9 @@ func parseTCPTunnelAuthResponse(data string) error {
 		return fmt.Errorf("failed to parse tcp tunnel auth response: %w", err)
 	}
 	if response.Code != 0 {
+		if response.Code == 10000004 || response.Code == 75500002 {
+			log.Fatalf("tcp tunnel: aTrust session is invalid (code %d): %s", response.Code, response.Message)
+		}
 		return fmt.Errorf("tcp tunnel authentication failed (code %d): %s", response.Code, response.Message)
 	}
 	return nil
@@ -194,41 +206,6 @@ func waitForTCPConnect(ctx context.Context, conn net.Conn, reader *bufio.Reader)
 	return err
 }
 
-func waitForTCPAuth(ctx context.Context, conn net.Conn, reader *bufio.Reader) (err error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	cancelDone := make(chan struct{})
-	stopCancel := context.AfterFunc(ctx, func() {
-		defer close(cancelDone)
-		_ = conn.Close()
-	})
-	defer func() {
-		if !stopCancel() {
-			<-cancelDone
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			err = ctxErr
-		}
-	}()
-
-	header := make([]byte, 2)
-	if _, err := io.ReadFull(reader, header); err != nil {
-		return fmt.Errorf("failed to read tcp tunnel response: %w", err)
-	}
-	if header[0] != 0x53 || header[1] != 0x00 {
-		return fmt.Errorf("unexpected tcp tunnel response: %02X %02X", header[0], header[1])
-	}
-	response, err := readTCPProtocolResponse(reader)
-	if err != nil {
-		return fmt.Errorf("failed to read tcp tunnel protocol response: %w", err)
-	}
-	log.DebugPrint("Received protocol response:")
-	log.DebugDumpHex([]byte(response))
-	return parseTCPTunnelAuthResponse(response)
-}
-
 func waitForTCPConnectReply(ctx context.Context, conn net.Conn, reader *bufio.Reader) (reuse bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -248,31 +225,32 @@ func waitForTCPConnectReply(ctx context.Context, conn net.Conn, reader *bufio.Re
 		}
 	}()
 
-	for {
-		header := make([]byte, 2)
-		if _, err := io.ReadFull(reader, header); err != nil {
-			return false, fmt.Errorf("failed to read tcp tunnel response: %w", err)
-		}
-		if log.DebugEnabled() {
-			log.DebugPrintf("Received header: %02X %02X", header[0], header[1])
-		}
-		if header[0] == 0x05 && header[1] == 0x81 {
-			continue
-		}
-		if header[0] != 0x53 || header[1] != 0x00 {
-			return false, fmt.Errorf("unexpected tcp tunnel response: %02X %02X", header[0], header[1])
-		}
+	serverHello := make([]byte, 2)
+	if _, err := io.ReadFull(reader, serverHello); err != nil {
+		return false, fmt.Errorf("failed to read tcp tunnel server hello: %w", err)
+	}
+	if log.DebugEnabled() {
+		log.DebugPrintf("Received server hello: %02X %02X", serverHello[0], serverHello[1])
+	}
+	if serverHello[0] != 0x05 || serverHello[1] != 0x81 {
+		return false, fmt.Errorf("unexpected tcp tunnel server hello: %02X %02X", serverHello[0], serverHello[1])
+	}
 
-		response, err := readTCPProtocolResponse(reader)
-		if err != nil {
-			return false, fmt.Errorf("failed to read tcp tunnel protocol response: %w", err)
-		}
-		log.DebugPrint("Received protocol response:")
-		log.DebugDumpHex([]byte(response))
-		if err := parseTCPTunnelAuthResponse(response); err != nil {
-			return false, err
-		}
-		break
+	authHeader := make([]byte, 2)
+	if _, err := io.ReadFull(reader, authHeader); err != nil {
+		return false, fmt.Errorf("failed to read tcp tunnel auth response: %w", err)
+	}
+	if authHeader[0] != 0x53 || authHeader[1] != 0x00 {
+		return false, fmt.Errorf("unexpected tcp tunnel auth response: %02X %02X", authHeader[0], authHeader[1])
+	}
+	response, err := readTCPProtocolResponse(reader)
+	if err != nil {
+		return false, fmt.Errorf("failed to read tcp tunnel protocol response: %w", err)
+	}
+	log.DebugPrint("Received protocol response:")
+	log.DebugDumpHex([]byte(response))
+	if err := parseTCPTunnelAuthResponse(response); err != nil {
+		return false, err
 	}
 
 	status, reuse, err := readSOCKS5ConnectReply(reader)
@@ -476,27 +454,46 @@ func calcXRequestSig(key []byte, data []byte) string {
 	return strings.ToUpper(hex.EncodeToString(sum))
 }
 
-func matchTCPIPResource(index *ipresource.Index, addr *net.TCPAddr) (client.IPResource, bool) {
-	return index.MatchLastWhere(addr.IP, "tcp", addr.Port, func(resource client.IPResource) bool {
+func matchTCPIPResource(index *ipresource.Index, addr *net.TCPAddr, ignoreTCPPrefL3 bool) (client.IPResource, bool) {
+	if resource, ok := index.MatchLastWhere(addr.IP, "tcp", addr.Port, func(resource client.IPResource) bool {
 		return !resource.EnableTCPPrefL3
-	})
+	}); ok {
+		return resource, true
+	}
+	if ignoreTCPPrefL3 {
+		return index.MatchLast(addr.IP, "tcp", addr.Port)
+	}
+	return client.IPResource{}, false
 }
 
-func tcpTunnelAuthDestinations(addr *net.TCPAddr, domain string) (destAddr, destIP string) {
-	destAddr = addr.String()
-	if domain != "" {
-		destAddr = fmt.Sprintf("%s:%d", domain, addr.Port)
-		destIP = addr.IP.String()
+func tcpTunnelAuthDestinations(realDstHost string, port int, domain string, addrPretend bool) (destAddr, destIP string) {
+	destAddr = net.JoinHostPort(realDstHost, strconv.Itoa(port))
+	if !addrPretend && domain != "" {
+		destAddr = net.JoinHostPort(domain, strconv.Itoa(port))
+		destIP = realDstHost
 	}
 	return destAddr, destIP
 }
 
+func tcpTunnelRealDstHost(addr *net.TCPAddr, domain string, addrPretend bool) string {
+	if addrPretend && domain != "" {
+		return domain
+	}
+	return addr.IP.String()
+}
+
 func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, error) {
+	sid, err := c.sessionSID()
+	if err != nil {
+		return nil, err
+	}
 	appID := ""
 	nodeGroupID := ""
 	domain := ""
+	addrPretend := true
+	ignoreTCPPrefL3 := resolve.IgnoreTCPPrefL3(ctx)
 	if resource, ok := ctx.Value(resolve.ContextKeyDomainResource).(client.DomainResource); ok {
-		if resource.EnableTCPPrefL3 {
+		if resource.EnableTCPPrefL3 && !ignoreTCPPrefL3 {
 			return nil, fmt.Errorf("host:%s port:%d prefers L3 tunnel: %w", addr.IP, addr.Port, client.ErrResourceNotFound)
 		}
 		appID = resource.AppID
@@ -504,9 +501,10 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 		if res := ctx.Value(resolve.ContextKeyResolveHost); res != nil {
 			domain = res.(string)
 		}
+		addrPretend = resource.AddrPretend
 	}
 	if appID == "" {
-		resource, ok := matchTCPIPResource(c.resourceIndex, addr)
+		resource, ok := matchTCPIPResource(c.resourceIndex, addr, ignoreTCPPrefL3)
 		if ok {
 			appID = resource.AppID
 			nodeGroupID = resource.NodeGroupID
@@ -526,7 +524,7 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 	if nodeAddr == "" {
 		return nil, fmt.Errorf("no available aTrust node for group %q", nodeGroupID)
 	}
-	conn, err := c.underlayDialer.DialTLSContext(ctx, "tcp", nodeAddr, tunnelTLSConfig(c.tlsKeyLogWriter))
+	conn, err := dialTLSContext(ctx, c.underlayDialer, "tcp", nodeAddr, tunnelTLSConfig(c.tlsKeyLogWriter))
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to aTrust server: %w", err)
 	}
@@ -542,7 +540,8 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 	}
 	procHash := fmt.Sprintf("%X", sha256.Sum256([]byte(procPath)))
 
-	destAddr, destIP := tcpTunnelAuthDestinations(addr, domain)
+	realDstHost := tcpTunnelRealDstHost(addr, domain, addrPretend)
+	destAddr, destIP := tcpTunnelAuthDestinations(realDstHost, addr.Port, domain, addrPretend)
 
 	signKeyBytes, err := hex.DecodeString(c.SignKey)
 	if err != nil {
@@ -550,7 +549,7 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 		return nil, fmt.Errorf("invalid sign key: %w", err)
 	}
 	authRequest := tcpTunnelAuthRequest{
-		SID:          c.SID,
+		SID:          sid,
 		AppID:        appID,
 		URL:          "tcp://" + destAddr,
 		DeviceID:     c.DeviceID,
@@ -586,7 +585,7 @@ func (c *Client) DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, erro
 	initHeader := []byte{0x05, 0x01, 0x81, 0x53, 0x03}
 	initMsg := append(initHeader, lenBytes[:]...)
 	initMsg = append(initMsg, msgBytes...)
-	destMsg, err := encodeTCPTunnelDestination(addr.IP, addr.Port, c.tcpTunnelZeroRTT)
+	destMsg, err := encodeTCPTunnelDestination(realDstHost, addr.Port, c.tcpTunnelZeroRTT)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err

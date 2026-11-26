@@ -6,22 +6,23 @@ import (
 	"context"
 	"crypto"
 	"crypto/tls"
-	"fmt"
 	"net"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/containers/winquit/pkg/winquit"
 	"github.com/mythologyli/zju-connect/client"
 	atrustclient "github.com/mythologyli/zju-connect/client/atrust"
+	"github.com/mythologyli/zju-connect/client/atrust/auth"
 	easyconnectclient "github.com/mythologyli/zju-connect/client/easyconnect"
 	"github.com/mythologyli/zju-connect/configs"
 	"github.com/mythologyli/zju-connect/dial"
 	"github.com/mythologyli/zju-connect/internal/hook_func"
 	"github.com/mythologyli/zju-connect/internal/keylog"
-	"github.com/mythologyli/zju-connect/internal/underlay"
 	"github.com/mythologyli/zju-connect/log"
 	"github.com/mythologyli/zju-connect/resolve"
 	"github.com/mythologyli/zju-connect/service"
@@ -29,6 +30,7 @@ import (
 	"github.com/mythologyli/zju-connect/stack/gvisor"
 	"github.com/mythologyli/zju-connect/stack/tcptunnel"
 	"github.com/mythologyli/zju-connect/stack/tun"
+	"github.com/mythologyli/zju-connect/underlay"
 	"golang.org/x/crypto/pkcs12"
 	"inet.af/netaddr"
 )
@@ -36,6 +38,10 @@ import (
 var conf configs.Config
 
 func main() {
+	if exitCode := initialize(os.Args[1:]); exitCode >= 0 {
+		os.Exit(exitCode)
+	}
+
 	log.Init()
 
 	log.Println("Start ZJU Connect " + zjuConnectVersionString())
@@ -47,9 +53,6 @@ func main() {
 			log.Printf("Initial ZJU-Connect failed: %s", err)
 		}
 		os.Exit(1)
-	}
-	if conf.Protocol != "easyconnect" && conf.Protocol != "atrust" {
-		log.Fatalf("Unsupported VPN protocol: %s", conf.Protocol)
 	}
 	underlayDialer, underlayErr := underlay.New(underlay.Options{
 		InterfaceName:  conf.BindInterface,
@@ -93,22 +96,27 @@ func main() {
 			}
 		}
 
-		vpnClient = easyconnectclient.NewClient(
-			conf.ServerAddress+":"+fmt.Sprintf("%d", conf.ServerPort),
-			conf.Username,
-			conf.Password,
-			conf.TOTPSecret,
-			tlsCert,
-			conf.TwfID,
-			!conf.DisableMultiLine,
-			!conf.DisableServerConfig,
-			!conf.SkipDomainResource,
-			underlayDialer,
-			tlsKeyLogWriter,
-		)
+		vpnClient = easyconnectclient.NewClient(easyconnectclient.Options{
+			Server: net.JoinHostPort(conf.ServerAddress, strconv.Itoa(conf.ServerPort)),
+			Auth: easyconnectclient.AuthOptions{
+				Username:      conf.Username,
+				Password:      conf.Password,
+				TOTPSecret:    conf.TOTPSecret,
+				Certificate:   tlsCert,
+				GraphCodeFile: conf.GraphCodeFile,
+			},
+			SessionID:     conf.TwfID,
+			TestMultiLine: !conf.DisableMultiLine,
+			Resources: easyconnectclient.ResourceOptions{
+				Fetch:          !conf.DisableServerConfig,
+				IncludeDomains: !conf.SkipDomainResource,
+			},
+			UnderlayDialer:  underlayDialer,
+			TLSKeyLogWriter: tlsKeyLogWriter,
+		})
 
 		log.Printf("VPN protocol: %s", conf.Protocol)
-		err := vpnClient.(*easyconnectclient.Client).Setup(conf.GraphCodeFile)
+		err := vpnClient.(*easyconnectclient.Client).Setup()
 		if err != nil {
 			vpnClient.(*easyconnectclient.Client).Close()
 			_ = underlayDialer.Close()
@@ -116,6 +124,9 @@ func main() {
 				_ = tlsKeyLogWriter.Close()
 			}
 			log.Fatalf("VPN client setup error: %s", err)
+		}
+		if vpnClient.CanUseTCPTunnel() {
+			conf.TCPTunnelMode = true
 		}
 	case "atrust":
 		var err error
@@ -135,27 +146,57 @@ func main() {
 				log.Printf("Read client data file error: %s", err)
 				log.Println("Will create a new client data file if log in successfully")
 			}
+			log.Printf("Client data will be saved to %s", conf.ClientDataFile)
 		}
 
-		vpnClient = atrustclient.NewClient(conf.Username, conf.SID, conf.DeviceID, conf.SignKey, underlayDialer, tlsKeyLogWriter)
+		var loginMethod auth.LoginMethod
+		if conf.SID == "" || conf.DeviceID == "" || resourceData == nil {
+			loginMethod, err = auth.NewLoginMethod(auth.LoginMethodOptions{
+				AuthType:      conf.AuthType,
+				Username:      conf.Username,
+				Password:      conf.Password,
+				Phone:         conf.Phone,
+				Domain:        conf.LoginDomain,
+				GraphCodeFile: conf.GraphCodeFile,
+				CASTicket:     conf.CasTicket,
+				OAuth2Code:    conf.OAuth2Code,
+			})
+			if err != nil {
+				log.Fatalf("Configure aTrust login: %v", err)
+			}
+		}
+
+		vpnClient = atrustclient.NewClient(atrustclient.ClientOptions{
+			Session: atrustclient.SessionOptions{
+				Username:     conf.Username,
+				SID:          conf.SID,
+				DeviceID:     conf.DeviceID,
+				MACAddresses: conf.MACAddresses,
+				SignKey:      conf.SignKey,
+			},
+			UnderlayDialer:  underlayDialer,
+			TLSKeyLogWriter: tlsKeyLogWriter,
+		})
+
+		var saveClientDataFunc func(data []byte) error
+		if conf.ClientDataFile != "" {
+			saveClientDataFunc = func(data []byte) error {
+				return os.WriteFile(conf.ClientDataFile, data, 0600)
+			}
+		}
 
 		log.Printf("VPN protocol: %s", conf.Protocol)
-		clientData, err = vpnClient.(*atrustclient.Client).Setup(
-			conf.ServerAddress,
-			conf.ServerPort,
-			conf.Username,
-			conf.Password,
-			conf.Phone,
-			conf.LoginDomain,
-			conf.AuthType,
-			conf.GraphCodeFile,
-			conf.CasTicket,
-			conf.OAuth2Code,
-			conf.TOTPSecret,
-			clientData,
-			resourceData,
-			conf.UpdateBestNodesInterval,
-		)
+		clientData, err = vpnClient.(*atrustclient.Client).Setup(atrustclient.SetupOptions{
+			ServerAddress:            conf.ServerAddress,
+			ServerPort:               conf.ServerPort,
+			LoginMethod:              loginMethod,
+			TOTPSecret:               conf.TOTPSecret,
+			ClientData:               clientData,
+			ResourceData:             resourceData,
+			BestNodesRefreshInterval: time.Duration(conf.UpdateBestNodesInterval) * time.Second,
+			SessionRefreshInterval:   time.Duration(conf.SessionRefreshInterval) * time.Second,
+			SaveClientData:           saveClientDataFunc,
+		})
 		if err != nil {
 			vpnClient.(*atrustclient.Client).Close()
 			_ = underlayDialer.Close()
@@ -163,14 +204,6 @@ func main() {
 				_ = tlsKeyLogWriter.Close()
 			}
 			log.Fatalf("VPN client setup error: %s", err)
-		}
-
-		if conf.ClientDataFile != "" {
-			err = os.WriteFile(conf.ClientDataFile, clientData, 0644)
-			if err != nil {
-				log.Fatalf("Write client data file error: %s", err)
-			}
-			log.Printf("Client data saved to %s", conf.ClientDataFile)
 		}
 	}
 
@@ -345,17 +378,18 @@ func main() {
 
 	go vpnStack.Run()
 
-	if conf.Protocol == "atrust" {
-		conf.ProxyAll = false
-	}
 	vpnDialer := dial.NewDialer(vpnStack, vpnResolver, ipResources, conf.ProxyAll, conf.DialDirectProxy)
 
 	if conf.DNSServerBind != "" {
 		go service.ServeDNS(conf.DNSServerBind, localResolver)
 	}
 	if conf.TUNMode {
-		clientIP, _ := vpnClient.IP()
-		go service.ServeDNS(clientIP.String()+":53", localResolver)
+		clientIP, err := vpnClient.IP()
+		if err != nil || clientIP == nil {
+			log.Printf("Client IP unavailable, skip DNS binding: %v", err)
+		} else {
+			go service.ServeDNS(clientIP.String()+":53", localResolver)
+		}
 	}
 
 	if conf.SocksBind != "" {
@@ -373,7 +407,7 @@ func main() {
 	for _, portForwarding := range conf.PortForwardingList {
 		switch portForwarding.NetworkType {
 		case "tcp":
-			go service.ServeTCPForwarding(vpnStack, portForwarding.BindAddress, portForwarding.RemoteAddress)
+			go service.ServeTCPForwarding(vpnDialer.Dial, portForwarding.BindAddress, portForwarding.RemoteAddress)
 		case "udp":
 			go service.ServeUDPForwarding(vpnStack, portForwarding.BindAddress, portForwarding.RemoteAddress)
 		default:

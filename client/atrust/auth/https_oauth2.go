@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/mythologyli/zju-connect/client/authchallenge"
 	"github.com/mythologyli/zju-connect/log"
 )
 
@@ -57,32 +58,27 @@ func (s *Session) httpsOauth2CallbackFromCode(loginDomain, code string) string {
 }
 
 func (s *Session) interactiveHttpsOauth2(loginURL string) (string, error) {
-	log.Printf("Visit %s to login, and catch the callback url", loginURL)
-	log.Println("Please enter the callback url:")
-	var callback string
-	_, err := fmt.Scanln(&callback)
+	response, err := s.challengeHandler.HandleExternalLogin(authchallenge.ExternalLoginChallenge{
+		Kind:     authchallenge.ExternalLoginOAuth2,
+		LoginURL: loginURL,
+		Message:  "Please enter the callback URL:",
+	})
 	if err != nil {
 		return "", err
 	}
 
-	callbackURL, err := url.Parse(callback)
+	callbackURL, err := url.Parse(response.CallbackURL)
 	if err != nil {
 		return "", err
 	}
-	if err := validateHTTPSOauth2CallbackURL(callbackURL, s.baseHost); err != nil {
+	if err := validateHTTPSOauth2CallbackURL(callbackURL); err != nil {
 		return "", err
 	}
 
-	return callback, nil
+	return response.CallbackURL, nil
 }
 
-func validateHTTPSOauth2CallbackURL(callbackURL *url.URL, baseHost string) error {
-	if callbackURL.Scheme != "https" {
-		return fmt.Errorf("invalid callback url: scheme not https")
-	}
-	if callbackURL.Host != baseHost {
-		return fmt.Errorf("invalid callback url: host not match")
-	}
+func validateHTTPSOauth2CallbackURL(callbackURL *url.URL) error {
 	if callbackURL.Path != "/passport/v1/auth/httpsOauth2" {
 		return fmt.Errorf("invalid callback url: path not match")
 	}
@@ -107,7 +103,7 @@ func (s *Session) httpsOauth2(callback string) error {
 	}
 	defer func() { s.client.CheckRedirect = prevCheckRedirect }()
 
-	resp, err := s.client.Do(req)
+	resp, err := s.request(req)
 	if err != nil {
 		return err
 	}

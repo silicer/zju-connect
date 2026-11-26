@@ -60,9 +60,17 @@ var dataFramePool = sync.Pool{
 
 type clientInfo struct {
 	sid          string
+	sidProvider  func() (string, error)
 	deviceID     string
 	connectionID string
 	username     string
+}
+
+func (info clientInfo) currentSID() (string, error) {
+	if info.sidProvider != nil {
+		return info.sidProvider()
+	}
+	return info.sid, nil
 }
 
 type l3TunnelConn struct {
@@ -518,6 +526,9 @@ func (c *l3TunnelConn) handleAuthResp(status byte, payload []byte) {
 		c.markAuthErrorFromPayload(payload, err)
 		return
 	}
+	if resp.Code == 10000004 || resp.Code == 75500002 {
+		log.Fatalf("l3-tunnel resource auth: aTrust session is invalid (code %d): %s", resp.Code, resp.Message)
+	}
 	ct := c.conntrackMgr.getByID(resp.Data.ConntrackHash)
 	if ct == nil {
 		ct = c.conntrackMgr.getByAuthResponseIP(resp.Data.IP)
@@ -628,11 +639,15 @@ func (c *l3TunnelConn) writeRaw(label string, data []byte) error {
 }
 
 func buildAuthRequest(info clientInfo, signKey []byte, meta packetMeta, ct *conntrack) ([]byte, error) {
+	sid, err := info.currentSID()
+	if err != nil {
+		return nil, err
+	}
 	url := fmt.Sprintf("%s:%s:%d", protoName(meta.proto), meta.dstIP.String(), meta.dstPort)
 	env := defaultEnv(info)
 
 	req := authRequestIP{
-		Sid:           info.sid,
+		Sid:           sid,
 		AppID:         ct.appID,
 		URL:           url,
 		DeviceID:      info.deviceID,
@@ -872,7 +887,11 @@ func logFrame(prefix string, data []byte) {
 }
 
 func (c *l3TunnelConn) authTunnel() error {
-	req, err := json.Marshal(authRequestSID{Sid: c.info.sid})
+	sid, err := c.info.currentSID()
+	if err != nil {
+		return err
+	}
+	req, err := json.Marshal(authRequestSID{Sid: sid})
 	if err != nil {
 		return err
 	}
@@ -911,17 +930,20 @@ func (c *l3TunnelConn) authTunnel() error {
 	}
 	log.DebugPrintf("l3-tunnel recv tunnel auth payload len=%d status=%d", len(payload), status)
 	log.DebugDumpHex(payload)
-	if status != 0 {
-		return fmt.Errorf("l3-tunnel tunnel auth status %d", status)
-	}
 	if len(payload) > 0 {
 		var resp authResponseSID
 		if err := json.Unmarshal(payload, &resp); err != nil {
 			return err
 		}
+		if resp.Code == 10000004 || resp.Code == 75500002 {
+			log.Fatalf("l3-tunnel: aTrust session is invalid (code %d): %s", resp.Code, resp.Message)
+		}
 		if resp.Code != 0 {
 			return fmt.Errorf("l3-tunnel tunnel auth failed: %d %s", resp.Code, resp.Message)
 		}
+	}
+	if status != 0 {
+		return fmt.Errorf("l3-tunnel tunnel auth status %d", status)
 	}
 
 	vipHeader := make([]byte, 4)

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/mythologyli/zju-connect/client/authchallenge"
 	"github.com/mythologyli/zju-connect/log"
 )
 
@@ -52,31 +53,26 @@ func (s *Session) casCallbackFromTicket(loginDomain, ticket string) string {
 }
 
 func (s *Session) interactiveCas(loginURL string) (string, error) {
-	log.Printf("Visit %s to login, and catch the callback url", loginURL)
-	log.Println("Please enter the callback url:")
-	var callback string
-	_, err := fmt.Scanln(&callback)
+	response, err := s.challengeHandler.HandleExternalLogin(authchallenge.ExternalLoginChallenge{
+		Kind:     authchallenge.ExternalLoginCAS,
+		LoginURL: loginURL,
+		Message:  "Please enter the callback url:",
+	})
 	if err != nil {
 		return "", err
 	}
 
-	callbackURL, err := url.Parse(callback)
+	callbackURL, err := url.Parse(response.CallbackURL)
 	if err != nil {
 		return "", err
 	}
-	if err := validateCASCallbackURL(callbackURL, s.baseHost); err != nil {
+	if err := validateCASCallbackURL(callbackURL); err != nil {
 		return "", err
 	}
-	return callback, nil
+	return response.CallbackURL, nil
 }
 
-func validateCASCallbackURL(callbackURL *url.URL, baseHost string) error {
-	if callbackURL.Scheme != "https" {
-		return fmt.Errorf("invalid callback url: scheme not https")
-	}
-	if callbackURL.Host != baseHost {
-		return fmt.Errorf("invalid callback url: host not match")
-	}
+func validateCASCallbackURL(callbackURL *url.URL) error {
 	if callbackURL.Path != "/passport/v1/auth/cas" {
 		return fmt.Errorf("invalid callback url: path not match")
 	}
@@ -101,7 +97,7 @@ func (s *Session) cas(callback string) error {
 	}
 	defer func() { s.client.CheckRedirect = prevCheckRedirect }()
 
-	resp, err := s.client.Do(req)
+	resp, err := s.request(req)
 	if err != nil {
 		return err
 	}

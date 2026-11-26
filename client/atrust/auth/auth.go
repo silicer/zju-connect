@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -10,11 +11,11 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/mythologyli/zju-connect/client"
+	"github.com/mythologyli/zju-connect/client/authchallenge"
 	"github.com/mythologyli/zju-connect/log"
 )
 
@@ -56,6 +57,7 @@ type Cookie struct {
 type ClientAuthData struct {
 	Cookies           []Cookie        `json:"cookies"`
 	DeviceID          string          `json:"device_id"`
+	MACAddresses      []string        `json:"mac_addresses,omitempty"`
 	ServerVersionInfo json.RawMessage `json:"server_version_info,omitempty"`
 }
 
@@ -91,10 +93,13 @@ func (i ServerVersionInfo) TCPTunnelZeroRTT() bool {
 }
 
 type Session struct {
-	client     *http.Client
-	deviceID   string
-	username   string
-	totpSecret string
+	ctx          context.Context
+	client       *http.Client
+	deviceID     string
+	macAddresses []string
+	signKey      []byte
+	username     string
+	totpSecret   string
 
 	baseHost string
 	baseURL  string
@@ -106,11 +111,17 @@ type Session struct {
 	pubKeyExp      string
 	antiReplayRand string
 	ticket         string
+	nextService    string
 
-	response map[string]json.RawMessage
+	response         map[string]json.RawMessage
+	challengeHandler authchallenge.Handler
 }
 
 func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...client.DialContextFunc) *Session {
+	return NewSessionContext(context.Background(), server, tlsKeyLogWriter, dialContext...)
+}
+
+func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Writer, dialContext ...client.DialContextFunc) *Session {
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
@@ -121,10 +132,11 @@ func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...client.
 		tr.DialContext = dialContext[0]
 	}
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second}
+	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second}
 
 	return &Session{
-		client:   client,
+		ctx:      ctx,
+		client:   httpClient,
 		baseHost: server,
 		baseURL:  "https://" + server,
 		rid:      base64.StdEncoding.EncodeToString([]byte(server)),
@@ -132,17 +144,47 @@ func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...client.
 	}
 }
 
+func (s *Session) request(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	stop := context.AfterFunc(s.ctx, cancel)
+
+	resp, err := s.client.Do(req.WithContext(ctx))
+	if err != nil {
+		stop()
+		cancel()
+		return nil, err
+	}
+
+	resp.Body = &releaseOnClose{ReadCloser: resp.Body, release: func() { stop(); cancel() }}
+	return resp, nil
+}
+
+type releaseOnClose struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *releaseOnClose) Close() error {
+	err := b.ReadCloser.Close()
+	b.release()
+	return err
+}
+
 type AuthInfo struct {
 	LoginDomain string `json:"loginDomain"`
+	AuthID      string `json:"authId"`
 	AuthType    string `json:"authType"`
 	AuthName    string `json:"authName"`
+	SubType     string `json:"subType"`
 	LoginURL    string `json:"loginUrl"`
 }
 
 type LoginOptions struct {
-	DeviceID   string
-	Cookies    []Cookie
-	TOTPSecret string
+	DeviceID         string
+	MACAddresses     []string
+	Cookies          []Cookie
+	TOTPSecret       string
+	ChallengeHandler authchallenge.Handler
 }
 
 type LoginResult struct {
@@ -190,24 +232,17 @@ func (s *Session) withGraphCheckCode(process func(string) (int, error), graphCod
 			return err
 		}
 
-		var graphCheckCode string
-		if graphCodeFile != "" {
-			if writeErr := os.WriteFile(graphCodeFile, imgData, 0644); writeErr != nil {
-				log.Printf("Warning: failed to write graph code image to %s: %v", graphCodeFile, writeErr)
-			} else {
-				log.Printf("Graph check code saved to %s", graphCodeFile)
-			}
-
-			log.Print("Please enter the graph check code JSON: ")
-			_, err = fmt.Scanln(&graphCheckCode)
-			if err != nil {
-				return err
-			}
-		} else {
-			graphCheckCode, err = serveCaptchaInBrowser(imgData, 5*time.Minute)
-			if err != nil {
-				return fmt.Errorf("failed to get captcha input: %w", err)
-			}
+		captchaResponse, err := s.challengeHandler.HandleClickCaptcha(authchallenge.ClickCaptchaChallenge{
+			Image:      imgData,
+			OutputPath: graphCodeFile,
+			Message:    "Please enter the graph check code JSON:",
+		})
+		if err != nil {
+			return fmt.Errorf("complete aTrust captcha challenge: %w", err)
+		}
+		graphCheckCode, err := graphCheckCodeFromResponse(captchaResponse, imgData)
+		if err != nil {
+			return fmt.Errorf("encode aTrust captcha response: %w", err)
 		}
 
 		log.DebugPrintf("graphCheckCode submitted: %s", graphCheckCode)
@@ -260,7 +295,7 @@ func (s *Session) continueAuth(step authStep) error {
 		case "auth/preEnhancedAuth", "auth/enhancedConfirm", "auth/enhancedDone":
 			step, err = s.completeEnhancedAuth(step)
 		case "auth/bindAuthDevice":
-			step, err = s.bindAuthDevice(step)
+			step, err = s.bindAuthDevice()
 		case "auth/token":
 			return fmt.Errorf("token authentication type is missing")
 		default:
@@ -309,13 +344,8 @@ func (s *Session) completeSMS(step authStep) (authStep, error) {
 }
 
 func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, error) {
-	sid := ""
 	if len(opts.Cookies) > 0 {
 		for _, cookie := range opts.Cookies {
-			if cookie.Host == s.baseHost && cookie.Scheme == "https" && cookie.Name == "sid" {
-				sid = cookie.Value
-			}
-
 			c := &http.Cookie{
 				Name:  cookie.Name,
 				Value: cookie.Value,
@@ -325,7 +355,12 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	}
 
 	s.deviceID = opts.DeviceID
+	s.macAddresses = opts.MACAddresses
 	s.totpSecret = opts.TOTPSecret
+	s.challengeHandler = opts.ChallengeHandler
+	if s.challengeHandler == nil {
+		s.challengeHandler = authchallenge.NewCLIHandler(authchallenge.CLIOptions{})
+	}
 	s.env = base64.StdEncoding.EncodeToString([]byte(`{"deviceId":"` + opts.DeviceID + `"}`))
 
 	isLogin, authInfoList, err := s.authConfig(false, true)
@@ -335,11 +370,15 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	if isLogin == 1 {
 		log.Println("Already logged in")
 		username, err := s.onlineInfo()
+		if err != nil {
+			return LoginResult{}, err
+		}
+		sid, cookies := sessionCookies(s)
 		return LoginResult{
 			Username: username,
 			SID:      sid,
-			Cookies:  opts.Cookies,
-		}, err
+			Cookies:  cookies,
+		}, nil
 	}
 
 	if method == nil {
@@ -368,7 +407,11 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		return LoginResult{}, err
 	}
 
-	err = s.continueAuth(authStep{Service: "auth/authCheck"})
+	nextService := s.nextService
+	if nextService == "" {
+		nextService = "auth/authCheck"
+	}
+	err = s.continueAuth(authStep{Service: nextService})
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -378,12 +421,21 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		return LoginResult{}, err
 	}
 
+	sid, cookies := sessionCookies(s)
+	return LoginResult{
+		Username: username,
+		SID:      sid,
+		Cookies:  cookies,
+	}, nil
+}
+
+func sessionCookies(s *Session) (string, []Cookie) {
 	cookies := make([]Cookie, 0)
+	sid := ""
 	for _, cookie := range s.client.Jar.Cookies(&url.URL{Host: s.baseHost, Scheme: "https"}) {
 		if cookie.Name == "sid" {
 			sid = cookie.Value
 		}
-
 		cookies = append(cookies, Cookie{
 			Host:   s.baseHost,
 			Scheme: "https",
@@ -391,10 +443,5 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 			Value:  cookie.Value,
 		})
 	}
-
-	return LoginResult{
-		Username: username,
-		SID:      sid,
-		Cookies:  cookies,
-	}, nil
+	return sid, cookies
 }

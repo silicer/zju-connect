@@ -19,6 +19,9 @@ func parseIPAuthResponse(data []byte) error {
 		return fmt.Errorf("failed to parse IP tunnel auth response: %w", err)
 	}
 	if response.Code != 0 {
+		if response.Code == 10000004 || response.Code == 75500002 {
+			log.Fatalf("IP tunnel: aTrust session is invalid (code %d): %s", response.Code, response.Message)
+		}
 		return fmt.Errorf("IP tunnel authentication failed (code %d): %s", response.Code, response.Message)
 	}
 	return nil
@@ -80,7 +83,7 @@ func readIPTunnelResponses(reader io.Reader) (net.IP, error) {
 	return net.IPv4(vipData[0], vipData[1], vipData[2], vipData[3]), nil
 }
 
-func (c *Client) getIP() error {
+func (c *Client) getIP(parent context.Context) error {
 	addr := c.BestNodes[c.MajorNodeGroup]
 	if addr == "" {
 		for _, node := range c.BestNodes {
@@ -92,9 +95,12 @@ func (c *Client) getIP() error {
 		return fmt.Errorf("no reachable node for ip request")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	conn, err := c.underlayDialer.DialTLSContext(ctx, "tcp", addr, tunnelTLSConfig(c.tlsKeyLogWriter))
+	conn, err := dialTLSContext(ctx, c.underlayDialer, "tcp", addr, tunnelTLSConfig(c.tlsKeyLogWriter))
 	if err != nil {
 		return err
 	}
@@ -102,7 +108,11 @@ func (c *Client) getIP() error {
 		_ = conn.Close()
 	}(conn)
 
-	authPayload, err := json.Marshal(authRequestSID{Sid: c.SID})
+	sid, err := c.sessionSID()
+	if err != nil {
+		return err
+	}
+	authPayload, err := json.Marshal(authRequestSID{Sid: sid})
 	if err != nil {
 		return fmt.Errorf("failed to marshal IP tunnel auth request: %w", err)
 	}

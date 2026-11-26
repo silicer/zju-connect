@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
+	"github.com/mythologyli/zju-connect/client/authchallenge"
 	"github.com/mythologyli/zju-connect/log"
 	"github.com/pquerna/otp/totp"
 )
@@ -20,42 +20,59 @@ type tokenResponse struct {
 }
 
 func (s *Session) completeTOTP() (authStep, error) {
-	token := ""
+	response := authchallenge.CodeResponse{}
 	if s.totpSecret != "" {
 		var err error
-		token, err = totp.GenerateCode(s.totpSecret, time.Now())
+		response.Code, err = totp.GenerateCode(s.totpSecret, time.Now())
 		if err != nil {
 			return authStep{}, fmt.Errorf("generate TOTP token: %w", err)
 		}
 	} else {
-		log.Print("Please enter the TOTP token: ")
-		if _, err := fmt.Scanln(&token); err != nil {
-			return authStep{}, err
+		challenge := authchallenge.CodeChallenge{
+			Kind:                 authchallenge.CodeTOTP,
+			Message:              "Please enter the TOTP token:",
+			CanSkipSecondaryAuth: true,
+		}
+		var err error
+		response, err = s.challengeHandler.HandleCodeChallenge(challenge)
+		if err != nil {
+			return authStep{}, fmt.Errorf("complete TOTP challenge: %w", err)
 		}
 	}
 
-	token, skipSecondaryAuth := parseTokenInput(token)
 	payload := map[string]interface{}{
 		"action":            "auth",
-		"totpToken":         token,
+		"totpToken":         response.Code,
 		"isPrevEffect":      false,
-		"skipSecondaryAuth": skipSecondaryAuth,
+		"skipSecondaryAuth": boolToInt(response.SkipSecondaryAuth),
 	}
 	s.addUsername(payload)
 	return s.submitToken(payload)
 }
 
 func (s *Session) completeRadius(service string) (authStep, error) {
-	log.Print("Please enter the RADIUS token: ")
-	token := ""
-	if _, err := fmt.Scanln(&token); err != nil {
-		return authStep{}, err
+	challenge := authchallenge.CodeChallenge{
+		Kind:                 authchallenge.CodeRadius,
+		Message:              "Please enter the RADIUS token:",
+		CanSkipSecondaryAuth: true,
+	}
+	response, err := s.challengeHandler.HandleCodeChallenge(challenge)
+	if err != nil {
+		return authStep{}, fmt.Errorf("complete RADIUS challenge: %w", err)
 	}
 
-	token, skipSecondaryAuth := parseTokenInput(token)
-	payload := map[string]interface{}{
-		"radiusToken":       token,
-		"skipSecondaryAuth": skipSecondaryAuth,
+	// aTrust requires the RADIUS token RSA-encrypted on /auth/challenge, like the password.
+	payload := map[string]interface{}{}
+	if service == "auth/challenge" {
+		encryptedToken, err := s.encryptChallengeResponse(response.Code)
+		if err != nil {
+			return authStep{}, fmt.Errorf("encrypt RADIUS token: %w", err)
+		}
+		payload["radiusToken"] = encryptedToken
+		// Omit skipSecondaryAuth: an extra field makes aTrust reject with error 75500000.
+	} else {
+		payload["radiusToken"] = response.Code
+		payload["skipSecondaryAuth"] = boolToInt(response.SkipSecondaryAuth)
 	}
 	s.addUsername(payload)
 	return s.submitTokenAt(service, payload)
@@ -67,12 +84,11 @@ func (s *Session) addUsername(payload map[string]interface{}) {
 	}
 }
 
-func parseTokenInput(input string) (string, int) {
-	input = strings.TrimSpace(input)
-	if strings.HasPrefix(input, "$") {
-		return strings.TrimSpace(strings.TrimPrefix(input, "$")), 1
+func boolToInt(value bool) int {
+	if value {
+		return 1
 	}
-	return input, 0
+	return 0
 }
 
 func (s *Session) submitToken(payload map[string]interface{}) (authStep, error) {
@@ -102,7 +118,7 @@ func (s *Session) submitTokenAt(service string, payload map[string]interface{}) 
 	req.Header.Set("x-sdp-env", s.env)
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
 
-	resp, err := s.client.Do(req)
+	resp, err := s.request(req)
 	if err != nil {
 		return authStep{}, err
 	}
@@ -134,7 +150,7 @@ func (s *Session) accessCheck() (authStep, error) {
 	req.Header.Set("x-csrf-token", s.csrfToken)
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
 
-	resp, err := s.client.Do(req)
+	resp, err := s.request(req)
 	if err != nil {
 		return authStep{}, err
 	}
