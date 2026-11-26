@@ -78,8 +78,9 @@ func (s *Session) pswImpl(username, password, loginDomain, graphCheckCode string
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Content-Type", "application/json;charset=utf-8")
 	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-env", s.env)
+	req.Header.Set("x-sdp-env", s.envForLogin())
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	s.applyDeviceHeaders(req)
 
 	resp, err := s.request(req)
 	if err != nil {
@@ -99,6 +100,13 @@ func (s *Session) pswImpl(username, password, loginDomain, graphCheckCode string
 			GraphCheckCodeEnable int    `json:"graphCheckCodeEnable"`
 			NextService          string `json:"nextService"`
 			AntiReplayRand       string `json:"antiReplayRand"`
+			// Env tells us whether the gateway expects an environment report
+			// before the next auth step. Ignoring it leaves the session
+			// half-registered and authCheck answers with a generic 75599999.
+			Env struct {
+				Need   bool   `json:"need"`
+				Timing string `json:"timing"`
+			} `json:"env"`
 		} `json:"data"`
 	}
 	err = json.Unmarshal(body, &re)
@@ -117,6 +125,8 @@ func (s *Session) pswImpl(username, password, loginDomain, graphCheckCode string
 		return 0, fmt.Errorf("password authentication succeeded without a ticket")
 	}
 	s.ticket = re.Data.Ticket
+	s.envNeed = re.Data.Env.Need
+	s.envTiming = re.Data.Env.Timing
 
 	s.nextService = re.Data.NextService
 	// The server issues a fresh antiReplayRand; the challenge token must use it (stale -> 75500000).

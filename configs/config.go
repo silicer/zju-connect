@@ -8,6 +8,11 @@ type Config struct {
 	Username            string                 `koanf:"username"`
 	Password            string                 `koanf:"password"`
 	TOTPSecret          string                 `koanf:"totp_secret"`
+	SDPEnvFile          string                 `koanf:"sdp_env_file"`
+	SDPEnv              string                 `koanf:"sdp_env"`
+	SDPEnvKey           string                 `koanf:"sdp_env_key"`
+	SDPEnvSelfBuilt     bool                   `koanf:"sdp_env_self_built"`
+	LoginMode           string                 `koanf:"login_mode"`
 	SocksBind           string                 `koanf:"socks_bind"`
 	SocksUser           string                 `koanf:"socks_user"`
 	SocksPasswd         string                 `koanf:"socks_passwd"`

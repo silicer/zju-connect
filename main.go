@@ -6,11 +6,13 @@ import (
 	"context"
 	"crypto"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"os"
 	"os/signal"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -186,11 +188,24 @@ func main() {
 		}
 
 		log.Printf("VPN protocol: %s", conf.Protocol)
+		sdpEnv, err := resolveSDPEnvWithOptions(conf, conf.DeviceID)
+		if err != nil {
+			log.Printf("aTrust: %v", err)
+			return
+		}
+		loginMode, err := auth.ParseLoginMode(conf.LoginMode)
+		if err != nil {
+			log.Printf("aTrust: %v", err)
+			return
+		}
+
 		clientData, err = vpnClient.(*atrustclient.Client).Setup(atrustclient.SetupOptions{
 			ServerAddress:            conf.ServerAddress,
 			ServerPort:               conf.ServerPort,
 			LoginMethod:              loginMethod,
 			TOTPSecret:               conf.TOTPSecret,
+			SDPEnv:                   sdpEnv,
+			LoginMode:                loginMode,
 			ClientData:               clientData,
 			ResourceData:             resourceData,
 			BestNodesRefreshInterval: time.Duration(conf.UpdateBestNodesInterval) * time.Second,
@@ -446,4 +461,47 @@ func main() {
 	} else {
 		log.Println("Shutdown ZJU-Connect success, Bye~")
 	}
+}
+
+// resolveSDPEnvWithOptions picks the x-sdp-env value from, in priority order:
+//
+//  1. an explicit -sdp-env value,
+//  2. a file written by the client (or by grab-sdp-env.sh),
+//  3. a locally built payload when -sdp-env-self-built and -sdp-env-key are set.
+//
+// The third mode reproduces the client's encryption exactly, so the gateway
+// sees the same 512-hex payload a real client would send; it only needs the
+// device AES key, which is stable per device/server.
+func resolveSDPEnvWithOptions(conf configs.Config, deviceID string) (string, error) {
+	if v := strings.TrimSpace(conf.SDPEnv); v != "" {
+		return v, nil
+	}
+	if f := strings.TrimSpace(conf.SDPEnvFile); f != "" {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return "", fmt.Errorf("read atrust sdp env file: %w", err)
+		}
+		if v := strings.TrimSpace(string(raw)); v != "" {
+			return v, nil
+		}
+	}
+	if !conf.SDPEnvSelfBuilt {
+		return "", nil
+	}
+	if strings.TrimSpace(conf.SDPEnvKey) == "" {
+		return "", fmt.Errorf("-sdp-env-self-built requires -sdp-env-key")
+	}
+	env := auth.CollectSDPEnv(deviceID, clientVersionForEnv())
+	built, err := auth.EncodeSDPEnv(conf.SDPEnvKey, env)
+	if err != nil {
+		return "", fmt.Errorf("build atrust sdp env: %w", err)
+	}
+	log.Printf("Built x-sdp-env locally (%d hex chars)", len(built))
+	return built, nil
+}
+
+// clientVersionForEnv reports the aTrust client version advertised in the env
+// payload. It matches the User-Agent the session already sends.
+func clientVersionForEnv() string {
+	return auth.ClientVersionForEnv()
 }

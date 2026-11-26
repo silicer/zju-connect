@@ -143,6 +143,9 @@ func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refres
 	s.pubKeyExp = re.Data.PubKeyExp
 	s.antiReplayRand = re.Data.AntiReplayRand
 	s.signKey = sangforSignatureKey(re.Data.AntiMITM)
+	// Keep the server's anti-MITM data: it carries devicePubKeyMod/Exp and the
+	// per-session challenge from which the x-sdp-env AES key is derived.
+	s.serverAntiMITM = re.Data.AntiMITM
 
 	isLogin := 0
 	if re.Data.IsLogin != nil {

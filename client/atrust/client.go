@@ -47,6 +47,8 @@ type SetupOptions struct {
 	ResourceData             []byte
 	BestNodesRefreshInterval time.Duration
 	ChallengeHandler         authchallenge.Handler
+	SDPEnv                   string
+	LoginMode                auth.LoginMode
 	SessionRefreshInterval   time.Duration
 	SaveClientData           func([]byte) error
 }
@@ -411,6 +413,8 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 			MACAddresses:     c.MACAddresses,
 			Cookies:          clientAuthData.Cookies,
 			TOTPSecret:       options.TOTPSecret,
+			SDPEnv:           options.SDPEnv,
+			Mode:             options.LoginMode,
 			ChallengeHandler: options.ChallengeHandler,
 		})
 		if err != nil {

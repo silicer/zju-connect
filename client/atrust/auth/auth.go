@@ -104,14 +104,30 @@ type Session struct {
 	baseHost string
 	baseURL  string
 
-	rid            string
-	env            string
+	rid string
+	env string
+	// suppliedEnv records that the caller provided x-sdp-env verbatim; such a
+	// value must be used as-is rather than re-derived.
+	suppliedEnv bool
+	// mode is the requested client identity.
+	mode LoginMode
+	// deviceEnv is resolved after authConfig and says whether this session will
+	// present the native-client identity. It is true either because an env was
+	// supplied or because one can be derived from the server challenge.
+	deviceEnv bool
+	// serverAntiMITM is the most recent antiMITMAttackData returned by
+	// authConfig; it is the input to the x-sdp-env key derivation.
+	serverAntiMITM antiMITMAttackData
 	csrfToken      string
 	pubKey         string
 	pubKeyExp      string
 	antiReplayRand string
 	ticket         string
 	nextService    string
+	// envNeed/envTiming come from the credential response: the gateway asks for
+	// an environment report before it will admit the session.
+	envNeed   bool
+	envTiming string
 
 	response         map[string]json.RawMessage
 	challengeHandler authchallenge.Handler
@@ -179,11 +195,66 @@ type AuthInfo struct {
 	LoginURL    string `json:"loginUrl"`
 }
 
+// LoginMode selects which client identity zju-connect presents to the gateway.
+//
+// The two identities are not just cosmetic: a real aTrust deployment can be
+// configured to only admit the native client, and the gateway distinguishes them
+// by whether the session carries a device-shaped x-sdp-env and whether it posts
+// the browser-only /controller/v1/public/reportEnv.
+type LoginMode int
+
+const (
+	// LoginModeAuto picks the native-client identity whenever an x-sdp-env can
+	// be produced (supplied by the caller or derived from the server challenge),
+	// and falls back to the browser identity otherwise.
+	LoginModeAuto LoginMode = iota
+	// LoginModeDevice forces the native-client identity. Login fails rather than
+	// silently downgrading if no env can be produced.
+	LoginModeDevice
+	// LoginModeBrowser forces the legacy web-portal identity.
+	LoginModeBrowser
+)
+
+func (m LoginMode) String() string {
+	switch m {
+	case LoginModeDevice:
+		return "device"
+	case LoginModeBrowser:
+		return "browser"
+	default:
+		return "auto"
+	}
+}
+
+// ParseLoginMode maps a user-facing string to a LoginMode.
+func ParseLoginMode(s string) (LoginMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return LoginModeAuto, nil
+	case "device", "client", "native":
+		return LoginModeDevice, nil
+	case "browser", "web", "portal":
+		return LoginModeBrowser, nil
+	default:
+		return LoginModeAuto, fmt.Errorf("unknown login mode %q (want auto, device or browser)", s)
+	}
+}
+
 type LoginOptions struct {
-	DeviceID         string
-	MACAddresses     []string
-	Cookies          []Cookie
-	TOTPSecret       string
+	DeviceID     string
+	MACAddresses []string
+	Cookies      []Cookie
+	TOTPSecret   string
+	// SDPEnv, when non-empty, is sent verbatim as the x-sdp-env header on the
+	// authentication requests. Real aTrust clients obtain this value from the
+	// local aTrust agent (/v1/service/getEnv, field data.encryptEnv) as a
+	// 256-byte AES blob encoded as hex. Leaving it empty falls back to the
+	// browser-shaped base64 JSON payload, which gateways enforcing the
+	// "virtual net component" login policy reject with 75500000.
+	SDPEnv string
+	// Mode selects the client identity to present. The zero value is
+	// LoginModeAuto, which preserves the previous behaviour.
+	Mode             LoginMode
 	ChallengeHandler authchallenge.Handler
 }
 
@@ -361,12 +432,19 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	if s.challengeHandler == nil {
 		s.challengeHandler = authchallenge.NewCLIHandler(authchallenge.CLIOptions{})
 	}
-	s.env = base64.StdEncoding.EncodeToString([]byte(`{"deviceId":"` + opts.DeviceID + `"}`))
+	s.env = resolveSDPEnv(opts.SDPEnv, opts.DeviceID)
+	s.suppliedEnv = strings.TrimSpace(opts.SDPEnv) != ""
+	s.mode = opts.Mode
 
 	isLogin, authInfoList, err := s.authConfig(false, true)
 	if err != nil {
 		return LoginResult{}, err
 	}
+
+	if err := s.resolveLoginMode(); err != nil {
+		return LoginResult{}, err
+	}
+	log.Printf("Presenting as %s client for this session", s.mode.String())
 	if isLogin == 1 {
 		log.Println("Already logged in")
 		username, err := s.onlineInfo()
@@ -402,9 +480,22 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		return LoginResult{}, err
 	}
 
-	err = s.reportEnv()
-	if err != nil {
-		return LoginResult{}, err
+	// The real aTrust client never posts /controller/v1/public/reportEnv; that
+	// endpoint is the browser/web-portal path and it labels the endpoint with
+	// device.type="browser". A client that presents a device-shaped x-sdp-env
+	// (obtained from the local agent) must behave like the native client and
+	// skip it, otherwise the two reports contradict each other.
+	// The credential step may ask for a pre-login environment report. The native
+	// client honours that request; skipping it leaves the session in a state the
+	// gateway answers with a generic 75599999 at authCheck.
+	if s.envNeed {
+		if reportErr := s.reportEnvBeforeLogin(); reportErr != nil {
+			log.Printf("Pre-login env report failed: %v", reportErr)
+		}
+	} else if !s.deviceEnv {
+		if err = s.reportEnv(); err != nil {
+			return LoginResult{}, err
+		}
 	}
 
 	nextService := s.nextService
@@ -444,4 +535,88 @@ func sessionCookies(s *Session) (string, []Cookie) {
 		})
 	}
 	return sid, cookies
+}
+
+// resolveSDPEnv picks the value sent in the x-sdp-env header.
+//
+// Real aTrust clients send a 256-byte AES blob (hex encoded, 512 chars) that
+// they obtain from the local agent's /v1/service/getEnv endpoint. The base64
+// JSON form is what the browser/web client sends, and gateways configured with
+// a "client with virtual net component" login policy reject it with code
+// 75500000 at authCheck.
+func resolveSDPEnv(supplied, deviceID string) string {
+	if env := strings.TrimSpace(supplied); env != "" {
+		log.Printf("Using supplied x-sdp-env (%d chars)", len(env))
+		return env
+	}
+	return base64.StdEncoding.EncodeToString([]byte(`{"deviceId":"` + deviceID + `"}`))
+}
+
+// applyDeviceHeaders adds the request headers the native aTrust client sends on
+// portal JSON calls. They are cosmetic for most gateways but gateways that
+// distinguish "native client" from "web portal" can look at them, so in device
+// mode we mirror them exactly.
+func (s *Session) applyDeviceHeaders(req *http.Request) {
+	if !s.deviceEnv {
+		return
+	}
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+}
+
+// envForLogin returns the x-sdp-env value to send on the credential call.
+//
+// Native-client identity: send the caller's value verbatim if one was supplied,
+// otherwise derive a fresh payload from the challenge the server just issued.
+// Browser identity: always send the legacy base64 JSON, so a gateway sees a
+// consistent story.
+func (s *Session) envForLogin() string {
+	if !s.deviceEnv {
+		return s.env
+	}
+	if s.suppliedEnv {
+		return s.env
+	}
+	data := s.serverAntiMITM
+	env, err := EncodeSDPEnvWithServerData(
+		data.DevicePubKeyMod, data.DevicePubKeyExp, data.Challenge,
+		CollectSDPEnvWithMACs(s.deviceID, ClientVersionForEnv(), s.macAddresses),
+	)
+	if err != nil {
+		log.Printf("Failed to build x-sdp-env from server data: %v", err)
+		return s.env
+	}
+	log.Printf("Built x-sdp-env from server challenge (%d hex chars)", len(env))
+	return env
+}
+
+// resolveLoginMode decides the identity for this session, now that authConfig
+// has supplied whatever challenge the key derivation needs.
+func (s *Session) resolveLoginMode() error {
+	canDevice := s.suppliedEnv || s.canBuildEnv()
+
+	switch s.mode {
+	case LoginModeDevice:
+		if !canDevice {
+			return fmt.Errorf("login mode device: cannot build x-sdp-env (no supplied env and server did not provide anti-MITM challenge data)")
+		}
+		s.deviceEnv = true
+	case LoginModeBrowser:
+		// Deliberately keep the legacy web-portal identity even though an env
+		// may be available; useful for comparing behaviour against a gateway.
+		s.deviceEnv = false
+	default: // LoginModeAuto
+		s.deviceEnv = canDevice
+	}
+	return nil
+}
+
+// canBuildEnv reports whether the server gave us enough data to derive
+// x-sdp-env for this session.
+func (s *Session) canBuildEnv() bool {
+	d := s.serverAntiMITM
+	return d.DevicePubKeyMod != "" && d.DevicePubKeyExp != "" && d.Challenge != ""
 }
