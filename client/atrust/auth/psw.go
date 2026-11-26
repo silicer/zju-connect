@@ -78,7 +78,7 @@ func (s *Session) pswImpl(username, password, loginDomain, graphCheckCode string
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Content-Type", "application/json;charset=utf-8")
 	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-env", s.envForLogin())
+	req.Header.Set("x-sdp-env", s.env)
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
 	s.applyDeviceHeaders(req)
 

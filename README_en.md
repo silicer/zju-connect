@@ -210,6 +210,11 @@ The old `disable_zju_dns` and `zju_dns_server` names, including their command-li
 + `sid`: aTrust SID, for debugging purposes, generally no need to add this argument.
 + `device-id`: aTrust device ID, for debugging purposes, generally no need to add this argument.
 + `sign-key`: aTrust signature key, for debugging purposes, generally no need to add this argument.
++ `login-mode`: Client identity, supports `auto` (default), `device` and `browser`. Some gateways require the client to carry device information collected on the local machine (`device`) and reject the login otherwise; `auto` uses that identity whenever the server offers the challenge data it needs, and falls back to `browser` when it cannot.
++ `sdp-env`: Set the `x-sdp-env` header value directly (captured from a real client). Takes precedence over `-sdp-env-file`. Useful when the gateway requires `x-sdp-env` to be issued by the native client. The value is bound to a device, so it has to be re-captured when the machine changes.
++ `sdp-env-file`: Read `x-sdp-env` from a file containing a single hexadecimal line; a trailing newline is ignored.
++ `sdp-env-self-built`: Derive `x-sdp-env` from local machine information instead of a captured value. Requires `-sdp-env-key`. Note the key is derived from the challenge the server issues on each login, so a pinned key only stays valid for the session it came from; prefer `-login-mode device`, which re-derives it automatically.
++ `sdp-env-key`: AES key (hex) used to derive `x-sdp-env` (32 bytes of hex), used together with `-sdp-env-self-built`.
 + `resource-file`: aTrust resource file, for debugging purposes, generally no need to add this argument.
 
 ### Schedule

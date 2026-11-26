@@ -228,6 +228,16 @@
 
 + `sign-key`: aTrust 签名密钥，调试用途，一般不需要加此参数
 
++ `login-mode`: 客户端身份，支持 `auto`（默认）、`device`、`browser`。部分服务端要求客户端携带由本机采集的设备信息（`device`），否则拒绝登录；`auto` 会在服务端下发挑战数据时自动使用该身份，无法采集时回退到 `browser`
+
++ `sdp-env`: 直接指定 `x-sdp-env` 请求头的值（在真实客户端上抓取），优先级高于 `-sdp-env-file`。适用于服务端要求 `x-sdp-env` 必须由原生客户端签发的场景。该值与设备绑定，换机后需重新获取
+
++ `sdp-env-file`: 从文件读取 `x-sdp-env`，文件内容为一行十六进制字符串，末尾换行会被忽略
+
++ `sdp-env-self-built`: 由本机信息推导 `x-sdp-env`，而不是使用抓取到的整串值。需要先用 `-sdp-env-key` 提供设备 AES 密钥。注意该密钥由每次登录时服务端下发的 challenge 参与推导，因此这个模式只在密钥仍然有效时可用；一般直接用 `-login-mode device` 更省事
+
++ `sdp-env-key`: 推导 `x-sdp-env` 所用的 AES 密钥（32 字节十六进制），需配合 `-sdp-env-self-built` 使用
+
 + `resource-file`: aTrust 资源文件，调试用途，一般不需要加此参数
 
 ### 计划表

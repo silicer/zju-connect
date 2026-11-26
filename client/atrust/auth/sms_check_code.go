@@ -77,6 +77,7 @@ func (s *Session) sendSms(phone, loginDomain, graphCheckCode string) (int, error
 	req.Header.Set("x-csrf-token", s.csrfToken)
 	req.Header.Set("x-sdp-env", s.env)
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	s.applyDeviceHeaders(req)
 
 	resp, err := s.request(req)
 	if err != nil {
@@ -132,6 +133,7 @@ func (s *Session) smsCheckCodeImpl(code, phone, loginDomain, graphCheckCode stri
 	req.Header.Set("x-csrf-token", s.csrfToken)
 	req.Header.Set("x-sdp-env", s.env)
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	s.applyDeviceHeaders(req)
 
 	resp, err := s.request(req)
 	if err != nil {

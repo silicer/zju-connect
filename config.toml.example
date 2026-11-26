@@ -70,4 +70,9 @@ session_refresh_interval = 1800 # aTrust authConfig refresh interval in seconds;
 sid = ""
 device_id = ""
 sign_key = ""
+login_mode = "" # auto (default), device or browser: which client identity to present
+sdp_env = "" # captured x-sdp-env value; takes precedence over sdp_env_file
+sdp_env_file = "" # file holding a captured x-sdp-env value
+sdp_env_self_built = false # derive x-sdp-env locally instead of using a captured value; pins the value for the whole run, prefer login_mode = "device"
+sdp_env_key = "" # AES key (hex, 32 bytes) for sdp_env_self_built; only valid for the challenge window it came from
 resource_file = ""

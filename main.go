@@ -190,13 +190,11 @@ func main() {
 		log.Printf("VPN protocol: %s", conf.Protocol)
 		sdpEnv, err := resolveSDPEnvWithOptions(conf, conf.DeviceID)
 		if err != nil {
-			log.Printf("aTrust: %v", err)
-			return
+			log.Fatalf("aTrust: %v", err)
 		}
 		loginMode, err := auth.ParseLoginMode(conf.LoginMode)
 		if err != nil {
-			log.Printf("aTrust: %v", err)
-			return
+			log.Fatalf("aTrust: %v", err)
 		}
 
 		clientData, err = vpnClient.(*atrustclient.Client).Setup(atrustclient.SetupOptions{
@@ -466,12 +464,14 @@ func main() {
 // resolveSDPEnvWithOptions picks the x-sdp-env value from, in priority order:
 //
 //  1. an explicit -sdp-env value,
-//  2. a file written by the client (or by grab-sdp-env.sh),
+//  2. a file holding a value captured from a real client,
 //  3. a locally built payload when -sdp-env-self-built and -sdp-env-key are set.
 //
-// The third mode reproduces the client's encryption exactly, so the gateway
-// sees the same 512-hex payload a real client would send; it only needs the
-// device AES key, which is stable per device/server.
+// Modes 2 and 3 both pin the value for the whole run. That is only sound while
+// the captured value is still valid: the AES key is derived from the challenge
+// authConfig issues on each login, so a value (or key) from an earlier session
+// will not match the next one. Device-mode login re-derives the key per session
+// and needs none of this; prefer -login-mode device over mode 3.
 func resolveSDPEnvWithOptions(conf configs.Config, deviceID string) (string, error) {
 	if v := strings.TrimSpace(conf.SDPEnv); v != "" {
 		return v, nil

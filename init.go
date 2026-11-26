@@ -90,7 +90,7 @@ func newFlagSet(defaults configs.Config) *pflag.FlagSet {
 	flags.String("sdp-env-file", defaults.SDPEnvFile, "aTrust: file containing the x-sdp-env value captured from a real client (enables gateways that require the virtual net component)")
 	flags.String("sdp-env", defaults.SDPEnv, "aTrust: x-sdp-env value to send on login (overrides -sdp-env-file)")
 	flags.String("sdp-env-key", defaults.SDPEnvKey, "aTrust: AES key (hex) used to build x-sdp-env locally; requires -sdp-env-self-built")
-	flags.Bool("sdp-env-self-built", defaults.SDPEnvSelfBuilt, "aTrust: build x-sdp-env from the local machine instead of reading a captured value")
+	flags.Bool("sdp-env-self-built", defaults.SDPEnvSelfBuilt, "aTrust: build x-sdp-env from the local machine instead of reading a captured value (experimental: pins the value for the whole run; -login-mode device is usually better)")
 	flags.String("login-mode", defaults.LoginMode, "aTrust: client identity to present: auto (default), device or browser")
 	flags.String("cert-file", defaults.CertFile, "Client certificate p12 file path for certificate login")
 	flags.String("cert-password", defaults.CertPassword, "Client certificate password")

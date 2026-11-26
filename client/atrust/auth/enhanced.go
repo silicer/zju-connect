@@ -43,6 +43,7 @@ func (s *Session) requestAuthStep(method string, step authStep, body []byte) (au
 	req.Header.Set("x-csrf-token", s.csrfToken)
 	req.Header.Set("x-sdp-env", s.env)
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	s.applyDeviceHeaders(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json;charset=utf-8")
 	}

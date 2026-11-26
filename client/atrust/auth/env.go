@@ -3,13 +3,11 @@ package auth
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
-	"runtime"
 	"sort"
 	"strings"
 )
@@ -75,20 +73,19 @@ func encodeSDPEnvRaw(key []byte, env sdpEnv) (string, error) {
 	return hex.EncodeToString(out), nil
 }
 
-// CollectSDPEnv fills an sdpEnv from the local machine, mirroring what the
-// aTrust agent reports. Only the fields the client always sends are filled;
-// EDR fields are left empty because they require the aTrust agent.
-// CollectSDPEnv builds the env payload from the local machine.
-//
-// macs, when non-empty, is used verbatim instead of probing the interfaces.
-// Callers pass the persisted MAC list from client data so the device identity
-// stays stable across sessions even if the machine's NICs change (containers,
-// VPN interfaces being created and removed, and so on).
+// CollectSDPEnv builds the env payload from the local machine, mirroring what
+// the aTrust agent reports. Only the fields the native client always sends are
+// filled; EDR fields are left empty because they require the aTrust agent.
 func CollectSDPEnv(deviceID, clientVersion string) sdpEnv {
 	return CollectSDPEnvWithMACs(deviceID, clientVersion, nil)
 }
 
 // CollectSDPEnvWithMACs is CollectSDPEnv with an explicit MAC address list.
+//
+// macs, when non-empty, is used verbatim instead of probing the interfaces.
+// Callers pass the persisted MAC list from client data so the device identity
+// stays stable across sessions even if the machine's NICs change (containers,
+// VPN interfaces being created and removed, and so on).
 func CollectSDPEnvWithMACs(deviceID, clientVersion string, macs []string) sdpEnv {
 	host, _ := os.Hostname()
 
@@ -150,7 +147,6 @@ func osInfo() (family, version, subOS string) {
 		version = strings.TrimSpace(string(raw))
 	}
 	subOS = distroName()
-	_ = runtime.GOOS
 	return family, version, subOS
 }
 
@@ -167,13 +163,12 @@ func distroName() string {
 	return ""
 }
 
-// sangforEnvSalt is the constant signing salt compiled into the client
-// (sangfor::SdpEnvCollector::calcSignKey sets it up as four 16-byte halves).
-const sangforEnvSalt = "3uW5IEy8KwDaOMK8uw1TmNr50U3aK1Qdu8b6vopXxGstzan3AJXxVNR6piuKi5Nq"
-
 // DeriveSDPEnvKey reproduces the AES key the real aTrust client uses for
 // x-sdp-env. Everything it needs comes from the server's authConfig response
-// plus the constant salt, so no capture is required.
+// plus the constant signing salt, so no capture is required.
+//
+// The derivation is the same one sangforSignatureKey implements: the SDK uses
+// one signing salt for both the MITM signature and the env blob.
 //
 // Recovered from sangfor::utilities::accordingSandCertGenerateSignKey
 // (libSdpPcMITMAdapter.so+0xd0910), verified byte-exactly against two
@@ -183,25 +178,15 @@ const sangforEnvSalt = "3uW5IEy8KwDaOMK8uw1TmNr50U3aK1Qdu8b6vopXxGstzan3AJXxVNR6
 //	A    = sha256(base + salt)                        (32 raw bytes)
 //	B    = sha256(UPPER_HEX(A) + challenge)           (32 raw bytes)
 //	key  = A XOR B
-//
-// The XOR is the loop at libSdpPcMITMAdapter.so+0xb82 which produces the
-// 32-byte key handed to EncodeAESPkcs5.
 func DeriveSDPEnvKey(devicePubKeyMod, devicePubKeyExp, challenge string) ([]byte, error) {
 	if devicePubKeyMod == "" || devicePubKeyExp == "" {
 		return nil, fmt.Errorf("derive x-sdp-env key: empty device public key")
 	}
-
-	a := sha256.Sum256([]byte(devicePubKeyMod + devicePubKeyExp + sangforEnvSalt))
-
-	// The second hash consumes the upper-case hex of the first digest.
-	hexA := strings.ToUpper(hex.EncodeToString(a[:]))
-	b := sha256.Sum256([]byte(hexA + challenge))
-
-	key := make([]byte, len(a))
-	for i := range a {
-		key[i] = a[i] ^ b[i]
-	}
-	return key, nil
+	return sangforSignatureKey(antiMITMAttackData{
+		DevicePubKeyMod: devicePubKeyMod,
+		DevicePubKeyExp: devicePubKeyExp,
+		Challenge:       challenge,
+	}), nil
 }
 
 // EncodeSDPEnvWithServerData builds x-sdp-env end to end from the server's

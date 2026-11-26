@@ -117,6 +117,7 @@ func (s *Session) submitTokenAt(service string, payload map[string]interface{}) 
 	req.Header.Set("x-csrf-token", s.csrfToken)
 	req.Header.Set("x-sdp-env", s.env)
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	s.applyDeviceHeaders(req)
 
 	resp, err := s.request(req)
 	if err != nil {

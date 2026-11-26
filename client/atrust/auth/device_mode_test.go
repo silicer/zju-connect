@@ -99,6 +99,12 @@ func TestBrowserModeStillReportsEnv(t *testing.T) {
 const stubModulus = "9F07C7124695022FAD928A213EFEAEF16674869C4E17E06C4BD6BC3F7ADFB6781F7BECF492197E1754E550AADD00FBF9E96C1071F3E050E072AD9C50AF35B73238B4F89961D42D080"
 
 func stubAuthServer(t *testing.T, reportEnv *bool) *httptest.Server {
+	return stubAuthServerRecording(t, reportEnv, nil)
+}
+
+// stubAuthServerRecording is stubAuthServer plus an optional pointer that
+// receives the x-sdp-env header the credential call actually sent.
+func stubAuthServerRecording(t *testing.T, reportEnv *bool, sentEnv *string) *httptest.Server {
 	t.Helper()
 	// 2048-bit modulus suffices; the server never decrypts in these tests.
 	const modulus = "C4A3B2E1D0F9E8D7C6B5A4938271605142334251607182930415263748596071829" +
@@ -121,6 +127,9 @@ func stubAuthServer(t *testing.T, reportEnv *bool) *httptest.Server {
 				`"devicePubKeyMod":"` + stubModulus + `","devicePubKeyExp":"10001",` +
 				`"challenge":"stub-challenge-value"}}}`))
 		case strings.Contains(r.URL.Path, "auth/psw"):
+			if sentEnv != nil {
+				*sentEnv = r.Header.Get("x-sdp-env")
+			}
 			// ticket is required before reportEnv; provide one so the flow can
 			// reach the browser report path in the non-device case.
 			_, _ = w.Write([]byte(`{"code":0,"data":{"nextService":"auth/authCheck",` +
@@ -129,6 +138,21 @@ func stubAuthServer(t *testing.T, reportEnv *bool) *httptest.Server {
 			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 		case strings.Contains(r.URL.Path, "onlineInfo"):
 			_, _ = w.Write([]byte(`{"code":0,"data":{"username":"u"}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+		}
+	}))
+}
+
+// stubAuthServerWithoutChallenge behaves like a gateway that offers no anti-MITM
+// data at all, so no device identity can be derived locally.
+func stubAuthServerWithoutChallenge(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "authConfig"):
+			_, _ = w.Write([]byte(`{"code":0,"data":{"isLogin":0,"csrfToken":"c",` +
+				`"authServerInfoList":[{"authType":"auth/psw","loginDomain":"local"}]}}`))
 		default:
 			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 		}
@@ -160,9 +184,12 @@ func TestLoginModeDeviceForcesNativeIdentity(t *testing.T) {
 
 // TestLoginModeBrowserSuppressesEnv is the mirror case: an explicit browser
 // request must not send a device-shaped env and must keep the legacy report.
+// It asserts the header actually put on the wire, not just the internal flag,
+// because that is where the two identities can diverge.
 func TestLoginModeBrowserSuppressesEnv(t *testing.T) {
 	var reportEnvCalled bool
-	srv := stubAuthServer(t, &reportEnvCalled)
+	var sentEnv string
+	srv := stubAuthServerRecording(t, &reportEnvCalled, &sentEnv)
 	defer srv.Close()
 
 	s := newTLSTestSession(srv)
@@ -180,10 +207,60 @@ func TestLoginModeBrowserSuppressesEnv(t *testing.T) {
 	if s.deviceEnv {
 		t.Fatal("browser mode must not present the native identity")
 	}
+	if sentEnv != browserSDPEnv("dev-1") {
+		t.Fatalf("browser mode sent x-sdp-env = %q, want the legacy base64 payload", sentEnv)
+	}
+	if strings.Contains(sentEnv, "5f77fb7d") {
+		t.Fatal("browser mode leaked the supplied device-shaped env")
+	}
+}
+
+// TestDeviceModeSendsSuppliedEnvOnWire pins that the supplied value really is
+// what reaches the gateway, not merely what the session stores.
+func TestDeviceModeSendsSuppliedEnvOnWire(t *testing.T) {
+	const supplied = "5f77fb7db63969f7d1205416f422eabc153e4b2295c05d4c7fce201e2fdeb7f9"
+
+	var reportEnvCalled bool
+	var sentEnv string
+	srv := stubAuthServerRecording(t, &reportEnvCalled, &sentEnv)
+	defer srv.Close()
+
+	s := newTLSTestSession(srv)
+	if _, err := s.Login(PasswordLogin{Username: "u", Password: "p", Domain: "local"}, LoginOptions{
+		DeviceID: "dev-1",
+		Mode:     LoginModeDevice,
+		SDPEnv:   supplied,
+	}); err != nil {
+		t.Fatalf("Login() error = %v", err)
+	}
+	if sentEnv != supplied {
+		t.Fatalf("credential call sent x-sdp-env = %q, want the supplied value", sentEnv)
+	}
 }
 
 // TestLoginModeDeviceFailsWithoutChallenge verifies device mode fails loudly
-// instead of silently downgrading to the browser identity.
+// instead of silently downgrading to the browser identity. The stub server
+// reports no anti-MITM challenge and no env is supplied, so there is nothing to
+// derive a device identity from.
+func TestLoginModeDeviceFailsWithoutChallenge(t *testing.T) {
+	srv := stubAuthServerWithoutChallenge(t)
+	defer srv.Close()
+
+	s := newTLSTestSession(srv)
+	_, err := s.Login(PasswordLogin{Username: "u", Password: "p", Domain: "local"}, LoginOptions{
+		DeviceID: "dev-1",
+		Mode:     LoginModeDevice,
+	})
+	if err == nil {
+		t.Fatal("device mode without challenge data must fail, not downgrade")
+	}
+	if !strings.Contains(err.Error(), "login mode device") {
+		t.Fatalf("error = %v, want a login-mode-device diagnostic", err)
+	}
+}
+
+// TestParseLoginMode covers the accepted spellings; the aliases exist so a
+// config file written by hand ("client", "native", "web", "portal") works.
 func TestParseLoginMode(t *testing.T) {
 	cases := map[string]LoginMode{
 		"":        LoginModeAuto,
