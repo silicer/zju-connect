@@ -476,6 +476,13 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		}
 	}
 	if options.SessionRefreshInterval > 0 {
+		// The refresh goroutine outlives this call, so the session it drives
+		// must not stay bound to setupCtx: setupCtx is cancelled by the
+		// deferred cancelSetup on return, and every refresh would then fail
+		// with "context canceled". Rebind before starting the goroutine.
+		if err := sess.SetLifetime(c.lifecycleCtx); err != nil {
+			return nil, err
+		}
 		c.startSessionRefresh(sess.Refresh, clientAuthData, options.SaveClientData, options.SessionRefreshInterval)
 	}
 

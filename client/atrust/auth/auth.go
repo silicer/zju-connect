@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	mathrand "math/rand"
@@ -12,6 +13,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mythologyli/zju-connect/client"
@@ -93,6 +95,9 @@ func (i ServerVersionInfo) TCPTunnelZeroRTT() bool {
 }
 
 type Session struct {
+	// ctx lifecycle is guarded by ctxMu because SetLifetime may rebind it while
+	// requests are in flight on other goroutines.
+	ctxMu        sync.RWMutex
 	ctx          context.Context
 	client       *http.Client
 	deviceID     string
@@ -166,9 +171,41 @@ func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Wr
 	}
 }
 
+// SetLifetime rebinds the context that bounds this session's whole lifetime.
+//
+// NewSessionContext takes that context at construction time, which is right for
+// a session that does not outlive its caller. A session that outlives the call
+// that created it — SetupContext builds one and then keeps it for background
+// refresh — needs to hand over a longer-lived context once setup succeeds,
+// otherwise every later request fails with "context canceled" the moment
+// setup's own context is cancelled on return.
+//
+// The replacement is deliberate rather than additive: the old context is
+// normally the one being retired, so continuing to honour it would reintroduce
+// the bug. Callers pass the context that should now bound the session, which
+// for SetupContext is the client lifetime.
+func (s *Session) SetLifetime(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("set session lifetime: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("set session lifetime: %w", err)
+	}
+	s.ctxMu.Lock()
+	s.ctx = ctx
+	s.ctxMu.Unlock()
+	return nil
+}
+
+func (s *Session) lifetime() context.Context {
+	s.ctxMu.RLock()
+	defer s.ctxMu.RUnlock()
+	return s.ctx
+}
+
 func (s *Session) request(req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancel(req.Context())
-	stop := context.AfterFunc(s.ctx, cancel)
+	stop := context.AfterFunc(s.lifetime(), cancel)
 
 	resp, err := s.client.Do(req.WithContext(ctx))
 	if err != nil {
