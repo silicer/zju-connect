@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -71,5 +73,50 @@ func TestAntiMITMRequestNonceMismatchIsReported(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "nonce mismatch") {
 		t.Fatalf("got %q, want a nonce mismatch", err)
+	}
+}
+
+// TestAntiMITMRequestSignsTheRequest covers the header the gateway actually
+// checks. Without X-Request-Sig the endpoint answers code 10000008 "interface
+// sig verify failed" — the same code it returns for a detected MITM attack —
+// so an unsigned request is indistinguishable from a reported attack at the
+// caller. Verified against a live gateway: the identical body succeeds once
+// this header is present.
+func TestAntiMITMRequestSignsTheRequest(t *testing.T) {
+	data := antiMITMProbeData()
+	var sawSignature string
+	var sawPath string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sawSignature = r.Header.Get("X-Request-Sig")
+		sawPath = r.URL.Path + "?" + r.URL.RawQuery
+		if sawSignature == "" {
+			_, _ = w.Write([]byte(`{"code":10000008,"message":"interface sig verify failed"}`))
+			return
+		}
+		var request struct {
+			Nonce string `json:"nonce"`
+		}
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Fatal(err)
+		}
+		response := []byte(fmt.Sprintf(`{"code":0,"data":{"nonce":%q,"antiMITMEnable":1}}`, request.Nonce))
+		w.Header().Set("X-Response-Sig", sangforHMAC(sangforSignatureKey(data), response))
+		_, _ = w.Write(response)
+	}))
+	defer server.Close()
+
+	session := newTLSTestSession(server)
+	if err := session.performAntiMITMRequest(data, "csrf-token"); err != nil {
+		t.Fatalf("signed anti-MITM request: %v", err)
+	}
+	if !strings.HasPrefix(sawPath, "/controller/v1/public/antiMITMRequest?") {
+		t.Fatalf("request path = %q", sawPath)
+	}
+	if len(sawSignature) != 64 {
+		t.Fatalf("X-Request-Sig = %q, want 64 hex chars", sawSignature)
 	}
 }

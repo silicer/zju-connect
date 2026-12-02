@@ -193,8 +193,10 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 	if s.deviceID != "" {
 		params.Set("mobileId", s.deviceID)
 	}
-	u := s.baseURL + "/controller/v1/public/antiMITMRequest"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u+"?"+params.Encode(), bytes.NewReader(payload))
+	const antiMITMPath = "/controller/v1/public/antiMITMRequest"
+	query := params.Encode()
+	u := s.baseURL + antiMITMPath
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u+"?"+query, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -203,6 +205,12 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 	req.Header.Set("x-csrf-token", csrfToken)
 	req.Header.Set("x-sdp-rid", s.rid)
 	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	// The gateway verifies this endpoint's request signature and rejects an
+	// unsigned call with code 10000008 "interface sig verify failed". That code
+	// reads like a MITM detection, but it only means the request was not
+	// signed, so omitting the header turns every anti-MITM request into a
+	// reported attack.
+	req.Header.Set("X-Request-Sig", sangforHMAC(sangforSignatureKey(data), append([]byte(antiMITMPath+"?"+query), payload...)))
 
 	resp, err := s.request(req)
 	if err != nil {
@@ -236,6 +244,13 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 		return fmt.Errorf("aTrust anti-MITM request denied: session not found")
 	}
 	if result.Code == 10000008 {
+		// Reached only when the request was signed and still rejected. The
+		// gateway reuses this code for both a real MITM detection and a
+		// signature it cannot verify, so carry its message through instead of
+		// asserting an attack.
+		if result.Message != "" {
+			return fmt.Errorf("aTrust anti-MITM request detected a MITM attack: %s", result.Message)
+		}
 		return fmt.Errorf("aTrust anti-MITM request detected a MITM attack")
 	}
 	if result.Code != 0 {
