@@ -25,13 +25,54 @@ aTrust 2.5.16.20 客户端，服务端为某真实 aTrust 网关（`Server: Sang
 | 信号 | 网页身份 | 原生客户端身份 |
 |---|---|---|
 | `auth/psw` 上的 `x-sdp-env` | base64 JSON，约 18~60 字节 | 512 个十六进制字符（256 字节 AES 密文） |
-| 是否调用 `POST /controller/v1/public/reportEnv` | 调用，且 `device.type:"browser"` | 从不调用 |
+| 是否调用 `POST /controller/v1/public/reportEnv` | 调用，且 `device.type:"browser"` | UI 进程不调用（见下节的进程边界说明） |
 
 zju-connect 原本两个信号都指向网页身份。更糟的是「自相矛盾」的组合：上游代码在
 `psw` 上发过设备形态的 env、下一步又上报自己是 `browser`——这正是触发
 「只能由装虚拟网卡的客户端登录」策略的典型来源。
 
 把这两条同时对齐到原生客户端，就是本仓库这部分改动的全部目的。
+
+## 两个进程：UI 与 agent
+
+这个客户端是**双进程**的，读本文之前必须先分清，否则会得出错误结论：
+
+```
+aTrustTray2 / Electron UI（Chromium，netlog 抓到的就是它）
+   │ HTTPS → localhost.sangfor.com.cn:54631   （agent 在本地起的 HTTPS 服务）
+   │    POST /v1/service/getEnv                  → {"encryptEnv":"<512 hex>"}
+   │    POST /v1/service/reportEnvBeforeLogin
+   │    POST /v1/service/checkMITMAttack         ← 触发 agent 去做真正的 MITM 校验
+   │ HTTPS → 网关 /passport/v1/*                 （登录认证流程，带 x-sdp-env）
+   ▼
+aTrustAgent（C++，插件 aTrustCore/*.so）
+   │ HTTPS → 网关 /controller/v1/*              （控制面：env 上报、策略、anti-MITM）
+   ▼
+aTrust 控制中心
+```
+
+关键点：**`--log-net-log` 只能看到 UI 进程的流量，看不到 agent 进程的出站请求。**
+agent 是独立进程，它的 HTTPS 连接由 `libNetwork.so` 自己发起，Chromium 的网络栈
+完全不经过它。所以「netlog 里没有某个 URL」只等于「UI 没发过」，不等于「真实客户端
+没发过」。
+
+按二进制里的能力分布可以确认这条分工：
+
+| 二进制 | 网关端点 | `X-Request-Sig` | 签名盐 | 归属 |
+|---|---|---|---|---|
+| `aTrustTray2`（UI） | 0 | 0 | 0 | UI，只管本地 54631 |
+| `plugins/aTrustCore/libaTrustCore.so` | 21 | 1 | 1 | agent |
+| `plugins/aTrustCore/libaTrustAuth.so` | 41 | 1 | 1 | agent |
+| `plugins/aTrustCore/libaTrustEnvReportor.so` | 12 | 0 | 1 | agent |
+| `libSdpPcMITMAdapter.so` | 11 | 1 | 1 | agent（anti-MITM） |
+
+UI 进程里既没有网关端点字符串，也没有签名盐，它**不可能**自己算出 `X-Request-Sig`；
+而 `X-Request-Sig` 正是网关 `/controller/v1/public/antiMITMRequest` 要求的头。
+所以这个 anti-MITM 往返在真实客户端里是 **agent 出站**完成的，UI 只负责通过本地
+`/v1/service/checkMITMAttack` 踢一脚。
+
+> 早期版本的本文曾写「真实客户端从不调用 `antiMITMRequest`」——那是只读 netlog
+> 得出的错误结论。更正：UI 不调用，agent 调用。
 
 ## 真实客户端的完整链路
 
@@ -57,15 +98,16 @@ zju-connect 原本两个信号都指向网页身份。更糟的是「自相矛�
    到 `authCheck` 再拿这份缓存跑准入策略——所以 `75500000` 在 `authCheck` 才爆发，
    排查时容易误以为是 `authCheck` 的请求有问题。
 2. **登录阶段没有 `public/reportEnv`。** 那个接口是网页版专用，它把端点标成
-   `device.type:"browser"`。真实客户端只在登录**之后**由 agent 往
-   `/controller/v1/user/reportEnv`（注意是 `user` 不是 `public`）周期上报。
+   `device.type:"browser"`。原生客户端的 env 上报发生在**登录后**，且是 agent 进程
+   往 `/controller/v1/user/reportEnv`（注意是 `user` 不是 `public`）周期上报。
+   UI 进程的 netlog 看不到这条，因为它是 agent 出的站（见上一节的进程边界）。
 
 真实客户端与本项目改动前的对比：
 
 | | 真实客户端 | 改动前的 zju-connect |
 |---|---|---|
 | `auth/psw` 的 `x-sdp-env` | 512 hex AES 密文 | base64 JSON（网页形态） |
-| `public/reportEnv` | 从不调用 | 在 `psw` 与 `authCheck` 之间调用，写死 `device.type:"browser"` |
+| `public/reportEnv`（登录阶段） | UI 不调用，agent 也不调这一步 | 在 `psw` 与 `authCheck` 之间调用，写死 `device.type:"browser"` |
 | `Accept` / `Sec-Fetch-*` | 有 | 无 |
 
 ## `x-sdp-env` 的明文结构
@@ -332,8 +374,41 @@ _ZN7sangfor7encrypt12EncryptUtils14EncodeAESPkcs5ERKNSt7__cxx1112basic_stringIcS
 - **gdb 异常退出会残留 int3 断点**，表现为后续 attach 直接 SIGTRAP/SIGSEGV，
   需要 `podman restart` 才能清干净。
 - **agent 的本地 API 要求 `Origin` 头**，缺了会返回 `{"code":11119003,"message":"Invalid request."}`。
+- **netlog 有进程盲区。** `--log-net-log` 只记录 UI（Chromium）进程的流量；agent 是独立
+  进程，它的出站 HTTPS 走 `libNetwork.so`，完全不出现在 netlog 里。据此断言「真实客户端
+  不调用某接口」是错的——要先确认那个接口是 UI 发还是 agent 发。
 - **早前试过一批看似 key 的常量**（`SangforAtrustSDPSangforSDPAtrust` 等），
   用它们 + MD5/SHA256 派生做 AES 解密，PKCS#7 padding 全都不成立——那些不是 key。
+
+## anti-MITM 请求的签名
+
+网关的 `/controller/v1/public/antiMITMRequest` 要求 `X-Request-Sig`，算法与 `reportEnv`
+同一套：
+
+```
+X-Request-Sig = HMAC-SHA256(sangforSignatureKey(data), "<path>?<query>" + <body>)
+```
+
+其中 `sangforSignatureKey` 就是上面 [AES 密钥派生公式](#aes-密钥派生公式)里那个
+`A XOR B`（`client/atrust/auth/anti_mitm.go:114`）。签名输入是**路径 + `?` + 原始 query
+串 + 原始请求体字节**，注意别用排序后的 query 或重新序列化的 body。
+
+漏发这个头会得到：
+
+```json
+{"code":10000008,"data":{},"message":"interface sig verify failed"}
+```
+
+坑在于 **`10000008` 同时用于「检测到 MITM 攻击」和「请求签名校验失败」**，只看 code
+会把它误读成真的攻击告警。带上签名后同一请求返回：
+
+```json
+{"code":0,"data":{"antiMITMEnable":1,"nonce":"…"},"message":"OK"}
+```
+
+`nonce` 由客户端生成（`sangforNonce`），服务端原样回显，用来确认这条链路对端没被替换。
+`10000004` 则是 `session not found`，通常在 `needTicket=0` 拿到空 ticket 时出现——
+`needTicket=1` 才会下发 73 字节的 ticket。
 
 ## 附：环境与证据
 
