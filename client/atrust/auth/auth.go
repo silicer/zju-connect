@@ -662,8 +662,18 @@ func (s *Session) resolveEnv(deviceID string) error {
 		s.env = browserSDPEnv(deviceID)
 	}
 
-	log.Printf("Presenting as %s client for this session", s.mode.String())
+	log.Printf("Presenting as %s client for this session", s.identityName())
 	return nil
+}
+
+// identityName reports the identity that was actually resolved, not the
+// requested mode. In auto mode a fallback to the browser payload is exactly the
+// case an operator needs to see, and reporting the mode would hide it.
+func (s *Session) identityName() string {
+	if s.deviceEnv {
+		return "device"
+	}
+	return "browser"
 }
 
 // canBuildEnv reports whether the server gave us enough data to derive

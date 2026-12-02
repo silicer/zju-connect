@@ -318,6 +318,35 @@ base64 JSON（网页形态），但这个值永远不会发出去：`Restore` �
 也只更新 cookie/SID，不会再走一遍身份判定；此时再临时派生一个 env 反而会与会话里早已
 存在的那份不一致。
 
+#### `-login-mode device` 在恢复时会失效吗
+
+不会报错，但也**不会生效**。三条路径各自的行为：
+
+| 入口 | 是否用设备身份 |
+|---|---|
+| 完整登录（`isLogin=0`） | 是，`resolveEnv` 按 `-login-mode` 决定 |
+| 登录路径的 `isLogin=1` 早返回 | 否，`resolveEnv` 根本没被调用，走的是浏览器的 cookie 会话 |
+| 纯恢复路径 `Restore` | 否，不发任何 env |
+
+所以 `-login-mode device` 的约束力只覆盖「这一次真的要登录」。前两条路径是
+**沿用服务端已有的会话**，此时再传一个设备 env 没有意义（网关拿不到配套的 challenge），
+硬要报错反而会让「cookie 还有效、只是网关这次没发 challenge」变成一次登录失败。
+
+要验证设备身份确实生效，看日志里这一行：
+
+```
+Presenting as device client for this session
+```
+
+它由 `identityName`（`client/atrust/auth/auth.go:672`）产出、在 `resolveEnv` 末尾打印
+（`:665`）。打印的是**实际解析出的身份**，不是请求的模式——auto 模式回退到网页身份时
+这里会显示 `browser`，而那正是最需要看见的情况。
+
+只有真正走了登录路径才会打出来；看到 `Already logged in` 就说明本次会话根本没判定身份。
+
+> 如果你需要「必须验证设备身份」的语义（例如排查策略），用 `-sid` 之外的方式强制
+> 重新登录：清掉 `client_data.json` 里的 cookie，或直接不传 `-client-data-file`。
+
 ### `-sdp-env-self-built` 的局限
 
 这个模式在启动时用静态 `-sdp-env-key` 造一次 env，然后整轮运行都发这一个值。但如上

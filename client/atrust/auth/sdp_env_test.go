@@ -130,3 +130,26 @@ func TestResolveEnvAutoFallsBackWithoutChallenge(t *testing.T) {
 		t.Fatalf("env = %q, want the legacy browser payload", s.env)
 	}
 }
+
+// TestIdentityNameReportsResolvedIdentity guards the log line operators use to
+// confirm which identity a session actually presented. Reporting the requested
+// mode would print "auto" on a fallback to the browser payload, which is
+// precisely the case that needs to be visible.
+func TestIdentityNameReportsResolvedIdentity(t *testing.T) {
+	device := sessionWithChallenge(LoginModeAuto, "")
+	if err := device.resolveEnv("dev-1"); err != nil {
+		t.Fatalf("resolveEnv: %v", err)
+	}
+	if got := device.identityName(); got != "device" {
+		t.Fatalf("auto with challenge -> identityName = %q, want device", got)
+	}
+
+	browser := NewSession("vpn.example.com", nil) // no anti-MITM data
+	browser.mode = LoginModeAuto
+	if err := browser.resolveEnv("dev-1"); err != nil {
+		t.Fatalf("resolveEnv: %v", err)
+	}
+	if got := browser.identityName(); got != "browser" {
+		t.Fatalf("auto without challenge -> identityName = %q, want browser", got)
+	}
+}
