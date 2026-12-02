@@ -181,6 +181,8 @@ func (s *Session) performAntiMITMRequest(data antiMITMAttackData, csrfToken stri
 }
 
 func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMITMAttackData, csrfToken string) error {
+	log.Println("Perform POST /controller/v1/public/antiMITMRequest")
+
 	nonce, err := sangforNonce()
 	if err != nil {
 		return fmt.Errorf("aTrust anti-MITM request failed: generate nonce: %w", err)
@@ -226,14 +228,21 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 	if err := json.Unmarshal(body, &result); err != nil {
 		return fmt.Errorf("aTrust anti-MITM request failed: invalid response: %w", err)
 	}
-	if result.Data.Nonce != nonce {
-		return fmt.Errorf("aTrust anti-MITM request nonce mismatch")
-	}
+	// Report the server's own verdict before comparing nonces. A rejected
+	// request carries no echoed nonce, so checking the nonce first turns every
+	// denial into "nonce mismatch" — including a genuine MITM detection, which
+	// is exactly the case where the real reason must not be lost.
 	if result.Code == 10000004 {
 		return fmt.Errorf("aTrust anti-MITM request denied: session not found")
 	}
 	if result.Code == 10000008 {
 		return fmt.Errorf("aTrust anti-MITM request detected a MITM attack")
+	}
+	if result.Code != 0 {
+		return fmt.Errorf("aTrust anti-MITM request failed with code %d: %s", result.Code, result.Message)
+	}
+	if result.Data.Nonce != nonce {
+		return fmt.Errorf("aTrust anti-MITM request nonce mismatch: local %s, server %q", nonce, result.Data.Nonce)
 	}
 
 	expected := sangforHMAC(sangforSignatureKey(data), body)
