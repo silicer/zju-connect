@@ -144,10 +144,22 @@ func dmiString(path string) string {
 func osInfo() (family, version, subOS string) {
 	family = "Linux"
 	if raw, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
-		version = strings.TrimSpace(string(raw))
+		version = kernelVersion(strings.TrimSpace(string(raw)))
 	}
 	subOS = distroName()
 	return family, version, subOS
+}
+
+// kernelVersion reduces a kernel release to the version the agent reports.
+//
+// libaTrustEnvChecker.so's os_version reads the utsname release and then
+// splits it ("split OsVersion fail"); the split is on the first '-'. A live
+// capture on kernel 7.2.11-arch1-1 produced "7.2.11", not the full release.
+func kernelVersion(release string) string {
+	if i := strings.IndexByte(release, '-'); i > 0 {
+		return release[:i]
+	}
+	return release
 }
 
 func distroName() string {
@@ -155,9 +167,32 @@ func distroName() string {
 	if err != nil {
 		return ""
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(line, "PRETTY_NAME=") {
-			return strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), `"`)
+	return osReleaseName(string(raw))
+}
+
+// osReleaseName extracts the distribution name from os-release content.
+//
+// The agent reads the NAME= key ("NAME=" and "/etc/os-release" are both in
+// libaTrustEnvChecker.so; PRETTY_NAME does not appear in it at all). That
+// matters: Debian's NAME is "Debian GNU/Linux" while PRETTY_NAME is
+// "Debian GNU/Linux 12 (bookworm)", and the live capture carried the bare
+// "Debian GNU/Linux" — i.e. the NAME value.
+func osReleaseName(content string) string {
+	values := make(map[string]string)
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		values[key] = strings.Trim(strings.TrimSpace(value), `"'`)
+	}
+	for _, key := range []string{"NAME", "NAME_EN", "PRETTY_NAME"} {
+		if v := values[key]; v != "" {
+			return v
 		}
 	}
 	return ""

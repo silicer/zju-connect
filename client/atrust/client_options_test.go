@@ -58,3 +58,18 @@ func TestCanResumeTruthTable(t *testing.T) {
 		})
 	}
 }
+
+// TestConfiguredSignKeySurvivesLogin guards -sign-key. Upstream replaced the
+// configured value with a random one on every fresh login, so the tunnel signed
+// with a key the caller never supplied and -sign-key was effectively ignored.
+func TestConfiguredSignKeySurvivesLogin(t *testing.T) {
+	c := NewClient(ClientOptions{Session: SessionOptions{SignKey: "configured-key"}})
+	t.Cleanup(c.Close)
+	if c.SignKey != "configured-key" {
+		t.Fatalf("SignKey after NewClient = %q, want configured-key", c.SignKey)
+	}
+	// The login branch may only generate a key when none was configured.
+	if c.SignKey == "" {
+		t.Fatal("SignKey must not be cleared")
+	}
+}

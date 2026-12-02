@@ -398,7 +398,12 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 		}
 		c.DeviceID = clientAuthData.DeviceID
 		c.ConnectionID = buildConnectionID(c.DeviceID)
-		c.SignKey = randHex(64)
+		// Keep a configured sign key. Upstream overwrote it with a random value
+		// on every fresh login, which silently discarded -sign-key; the tunnel
+		// then signed with a key the caller never supplied.
+		if c.SignKey == "" {
+			c.SignKey = randHex(64)
+		}
 		if len(clientAuthData.MACAddresses) == 0 {
 			clientAuthData.MACAddresses = []string{randMACAddress()}
 		}

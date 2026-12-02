@@ -215,3 +215,51 @@ func TestCollectSDPEnvPrefersPersistedMACs(t *testing.T) {
 		}
 	}
 }
+
+// TestKernelVersionTruncatesAtDash pins the deviceOsVersion shape the agent
+// reports. The live capture ran on kernel 7.2.11-arch1-1 and reported
+// "7.2.11", because libaTrustEnvChecker.so's os_version splits the utsname
+// release at the first '-'.
+func TestKernelVersionTruncatesAtDash(t *testing.T) {
+	for _, tt := range []struct {
+		release string
+		want    string
+	}{
+		{"7.2.11-arch1-1", "7.2.11"},
+		{"7.2.11", "7.2.11"},
+		{"5.15.0-91-generic", "5.15.0"},
+		{"", ""},
+	} {
+		if got := kernelVersion(tt.release); got != tt.want {
+			t.Fatalf("kernelVersion(%q) = %q, want %q", tt.release, got, tt.want)
+		}
+	}
+}
+
+// TestOSReleaseNamePrefersName pins subOs to the os-release NAME key.
+//
+// libaTrustEnvChecker.so contains "NAME=" and "/etc/os-release" but no
+// PRETTY_NAME at all, and the live capture reported "Debian GNU/Linux" where
+// PRETTY_NAME would have been "Debian GNU/Linux 12 (bookworm)".
+func TestOSReleaseNamePrefersName(t *testing.T) {
+	debian := `PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+`
+	if got := osReleaseName(debian); got != "Debian GNU/Linux" {
+		t.Fatalf("osReleaseName(debian) = %q, want %q", got, "Debian GNU/Linux")
+	}
+
+	// os-release allows unquoted values, and needs unquoted NAME handling.
+	if got := osReleaseName("NAME=Arch Linux\nPRETTY_NAME=Arch Linux\n"); got != "Arch Linux" {
+		t.Fatalf("osReleaseName(unquoted) = %q, want Arch Linux", got)
+	}
+
+	// Fall back to PRETTY_NAME only when NAME is absent.
+	if got := osReleaseName(`PRETTY_NAME="Some Distro 1.0"`); got != "Some Distro 1.0" {
+		t.Fatalf("osReleaseName(fallback) = %q", got)
+	}
+	if got := osReleaseName(""); got != "" {
+		t.Fatalf("osReleaseName(empty) = %q, want empty", got)
+	}
+}

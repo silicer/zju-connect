@@ -120,13 +120,18 @@ UI 进程里既没有网关端点字符串，也没有签名盐，它**不可能
 
 字段来源：
 
-| 字段 | 来源 |
-|---|---|
-| `deviceOsVersion` | 内核版本，`/proc/sys/kernel/osrelease` |
-| `modelName` | `/sys/class/dmi/id/product_name` |
-| `subOs` | `/etc/os-release` 的 `PRETTY_NAME` |
-| `mac` | 本机网卡（或持久化的 `mac_addresses`） |
-| `edrAgentId` | 需要真实 EDR agent，本项目留空 |
+| 字段 | 来源 | 证据 |
+|---|---|---|
+| `deviceName` | 主机名（`uname` / `gethostname`） | `libaTrustEnvChecker.so` 的 `os_hostname` 与 `getDeviceName get hostname fail`；抓包容器以 `-h atrust` 启动，所以值就是 `atrust` |
+| `deviceOsVersion` | 内核 release，**按第一个 `-` 截断** | 抓包内核为 `7.2.11-arch1-1`，上报值 `7.2.11`；`.so` 里有 `split OsVersion fail` / `getOsVersion get utsversion fail` |
+| `modelName` | `/sys/class/dmi/id/product_name` | `getHostModel get product name fail` |
+| `subOs` | `/etc/os-release` 的 **`NAME`**，不是 `PRETTY_NAME` | `.so` 里同时有 `NAME=` 和 `/etc/os-release`，但**完全没有 `PRETTY_NAME`**；且抓包值 `Debian GNU/Linux` 无版本号，正是 Debian 的 `NAME`（`PRETTY_NAME` 会是 `Debian GNU/Linux 12 (bookworm)`） |
+| `mac` | 本机网卡（或持久化的 `mac_addresses`） | `mac_address` 检查函数 |
+| `edrAgentId` | 需要真实 EDR agent，本项目留空 | — |
+| `clientVersion` | 客户端版本号 | 抓包为 `2.5.16.20`（安装版本） |
+
+> `deviceName` 这一项我一度以为真实客户端发的是固定串 `atrust`，其实那是抓包容器的
+> 主机名（`podman run -h atrust`）。本项目用 `os.Hostname()`，与真实客户端一致。
 
 > **这段明文里没有 `device.type`。** `device.type:"browser"` 属于
 > `public/reportEnv` 接口，与 `x-sdp-env` 是两条独立通道，不要混淆。
@@ -199,18 +204,41 @@ salt = 3uW5IEy8KwDaOMK8uw1TmNr50U3aK1Qdu8b6vopXxGstzan3AJXxVNR6piuKi5Nq
 
 | 位置 | 作用 |
 |---|---|
-| `client/atrust/auth/env.go:181` `DeriveSDPEnvKey` | `A XOR B` 派生 AES key |
-| `client/atrust/auth/env.go:194` `EncodeSDPEnvWithServerData` | 从 authConfig 三要素直接产出 512 hex |
-| `client/atrust/auth/env.go:46` `EncodeSDPEnv` | 给定 32 字节 hex key 加密一段 `sdpEnv` |
+| `client/atrust/auth/env.go:216` `DeriveSDPEnvKey` | `A XOR B` 派生 AES key |
+| `client/atrust/auth/env.go:229` `EncodeSDPEnvWithServerData` | 从 authConfig 三要素直接产出 hex 密文 |
+| `client/atrust/auth/env.go:46` `EncodeSDPEnv` | 给定 16/24/32 字节 hex key 加密一段 `sdpEnv` |
 | `client/atrust/auth/env.go:89` `CollectSDPEnvWithMACs` | 采集本机设备信息，MAC 可外部指定 |
-| `client/atrust/auth/auth.go:590` `Session.resolveEnv` | 登录时一次性定下本次会话的 env 与身份 |
-| `client/atrust/auth/auth.go:563` `browserSDPEnv` | 旧版网页 payload（base64 JSON） |
-| `client/atrust/auth/auth.go:572` `applyDeviceHeaders` | 补原生客户端的 `Accept` / `Sec-Fetch-*` 头 |
+| `client/atrust/auth/env.go:158` `kernelVersion` | 内核 release 按第一个 `-` 截断 |
+| `client/atrust/auth/env.go:180` `osReleaseName` | 取 os-release 的 `NAME`（回退 `NAME_EN`/`PRETTY_NAME`） |
+| `client/atrust/auth/auth.go:627` `Session.resolveEnv` | 登录时一次性定下本次会话的 env 与身份 |
+| `client/atrust/auth/auth.go:600` `browserSDPEnv` | 旧版网页 payload（base64 JSON） |
+| `client/atrust/auth/auth.go:609` `applyDeviceHeaders` | 补原生客户端的 `Accept` / `Sec-Fetch-*` 头 |
 | `client/atrust/auth/env_report.go:79` `reportEnvBeforeLogin` | 界面要求时执行 pre-login env 上报 |
 | `client/atrust/auth/env_report.go:32` `fetchEndpointStrategy` | 取网关要求的 env 变量表 |
-| `client/atrust/auth/request.go:247` `reportEnv` | 旧版浏览器上报，设备身份下不再调用 |
+| `client/atrust/auth/request.go:271` `reportEnv` | 旧版浏览器上报，设备身份下不再调用 |
 | `client/atrust/auth/psw.go:81` | 唯一发出 `x-sdp-env` 的凭证请求 |
 | `main.go:475` `resolveSDPEnvWithOptions` | 处理 `-sdp-env*` 三个显式参数 |
+
+### 与原版客户端的差异
+
+按「Go 实现的逻辑是否和 aTrust 原版一致」逐项核对后的结果。判定分四类：
+**一致**、**比原版更保守**、**已知不同**、**未证实**（没有对照抓包，不下结论）。
+
+| 行为 | 原版客户端 | 本仓库 | 判定 |
+|---|---|---|---|
+| `x-sdp-env` 出现在哪些请求 | 抓包只见到 `auth/psw` 一个 | `auth/psw` 必发；`sendSms`/`auth/sms`/`auth/token`/`enhanced` 也发 | **未证实**：只抓了密码登录，SMS/token 链路没有对照抓包，故保留现状不动 |
+| `authCheck` 是否带 env | 不带 | 不带 | 一致 |
+| `clientResource` / `onlineInfo` 是否带 env | 不带 | 不带 | 一致 |
+| `Accept` / `Accept-Language` / `Sec-Fetch-*` | `application/json, text/plain, */*` / `en-US` / `cross-site,cors,empty` | 同 | 一致 |
+| `deviceName` | 主机名 | `os.Hostname()` | 一致 |
+| `deviceOsVersion` | 内核 release 首段 | 同（`kernelVersion`） | 一致 |
+| `subOs` | os-release 的 `NAME` | 同（`osReleaseName`） | 一致 |
+| `clientVersion` | 安装版本（抓包 `2.5.16.20`） | 取自 `UserAgent` 常量 → `2.4.10.50` | **已知不同**：本仓库没有真实安装包可查版本，只能与自己的 UA 保持一致 |
+| `mac` | 本机网卡 | 持久化 `mac_addresses` 优先，否则探测 | 比原版更保守（避免容器/NIC 变化导致设备身份漂移） |
+| `edrAgentId` | 有 EDR 时填 | 恒空 | **已知不同**：没有 EDR agent |
+| `-login-mode device` 派生失败 | 不适用（原版从不缺 key） | 直接登录失败 | 比原版严格（宁可失败也不静默降级） |
+| anti-MITM 请求签名 | 由 agent 完成 | 由本仓库完成（`X-Request-Sig`） | 一致（同一算法，实测网关返回 `code:0`） |
+| 预登录 env 上报 | UI 经本地 agent 转交 | 直接 POST 网关 `reportEnv` | 架构差异：单进程无法复刻双进程，但网关接受的 wire format 相同 |
 
 ### 身份的确定时机
 
@@ -251,10 +279,44 @@ login mode device: cannot build x-sdp-env (no -sdp-env supplied and server did n
 ```
 
 本改动把 env 里的 `deviceId` 与 `mac` 都接到这份持久化数据上
-（`client/atrust/client.go:405` 恢复 MAC，`:413` 传入登录选项，
+（`client/atrust/client.go:410` 恢复 MAC，`:418` 传入登录选项，
 `CollectSDPEnvWithMACs` 优先使用它）。这么做的原因很实际：容器重建、VPN 网卡增删
 都会改变本机 MAC 列表，如果每次重新探测，服务端看到的「设备」就跟着变——对做了设备
 绑定的环境是灾难。
+
+#### `client_data.json` 能恢复什么、不能恢复什么
+
+这一点容易误解，值得写清楚。`ClientAuthData`（`client/atrust/auth/auth.go:59`）只有
+四个字段：`cookies`、`device_id`、`mac_addresses`、`server_version_info`。**没有 SID
+字段**——sid 只作为 `cookies` 数组里的一条 `sid` cookie 存在。
+
+而 `canResume`（`client/atrust/client.go:114`）的判据是：
+
+```go
+return c.SID != "" && c.DeviceID != "" && resourceData != nil
+```
+
+`c.SID` 只来自 `-sid` 或配置文件，**不从 `client_data.json` 里读**。但这不等于
+「`client_data.json` 恢复不了会话」——它走的是另一条路：
+
+| 场景 | 走哪条路 | 说明 |
+|---|---|---|
+| 只给了 `-client-data-file`（cookie 含 sid） | **登录路径的「已登录」分支** | `canResume` 为假 → 走 `Login`；`Login` 先用存下的 cookie 请求 `authConfig`，服务端答 `isLogin=1`，于是打印 `Already logged in`、调 `onlineInfo`，直接返回新 SID 与 cookie。**没有任何凭证交互、也不构造 env** |
+| `-sid` + `-device-id` + `-resource-file` 齐备 | 纯恢复路径（`Restore`） | 连 `authConfig` 都不发，直接用 SID cookie 发 `getIP` |
+| `-client-data-file` 里 cookie 已失效 | 真正的登录 | `authConfig` 答 `isLogin=0`，此时才需要登录方法（`main.go:155` 没有构造就会报 `login method is nil, but user is not logged in`） |
+
+第一条容易看漏：`client/atrust/auth/auth.go:487` 的 `isLogin == 1` 早返回发生在
+`resolveEnv` **之前**，所以「已登录」分支全程不发、也不构造 `x-sdp-env`。这一点是
+刻意的——已有会话不该因为网关这次没下发 challenge 而登录失败。代价是这条路径上
+设备身份完全不参与；如果策略只认设备身份，走这条路的会话不会体现它。
+
+纯恢复路径下 `Restore`（`client/atrust/auth/refresh.go:16`）会把 `s.env` 设成
+base64 JSON（网页形态），但这个值永远不会发出去：`Restore` 之后只调 `ClientResource`
+与 `getIP`，两者都不带 `x-sdp-env`，而整个恢复路径上也没有任何 `resolveEnv` 调用把它
+换成设备形态。这是刻意的——设备身份绑定在 `authConfig` 下发的 challenge 上，而恢复
+路径即使后来跑 `Refresh`（`client/atrust/auth/refresh.go:39`，确实会发 `authConfig`）
+也只更新 cookie/SID，不会再走一遍身份判定；此时再临时派生一个 env 反而会与会话里早已
+存在的那份不一致。
 
 ### `-sdp-env-self-built` 的局限
 
@@ -312,10 +374,19 @@ login mode device: cannot build x-sdp-env (no -sdp-env supplied and server did n
 | `TestDeviceModeSendsSuppliedEnvOnWire` | 实际发出的 header 值 |
 | `TestLoginModeBrowserSuppressesEnv` | browser 模式发出的 header 是网页 payload |
 | `TestPreLoginEnvReportRunsWhenRequested` | 网关要求时执行 pre-login 上报 |
+| `TestLiveGatewayAntiMITMDataVerifies` | 真实网关下发的 `antiMITMAttackData` 能通过 challenge 与 mitmSig 校验 |
+| `TestAntiMITMSignatureCoversFieldValues` | 签名覆盖的是规范化字段值，改 `mitmSig`/任意值即失效，重排版不影响 |
+| `TestKernelVersionTruncatesAtDash` | `deviceOsVersion` 只取内核 release 首段 |
+| `TestOSReleaseNamePrefersName` | `subOs` 取 os-release 的 `NAME` 而非 `PRETTY_NAME` |
+| `TestConfiguredSignKeySurvivesLogin` | `-sign-key` 不会被随机值覆盖 |
 
 `TestDeviceModeSendsSuppliedEnvOnWire` 和 `TestLoginModeBrowserSuppressesEnv` 断言的是
 **实际写进请求头的值**，而不只是内部的 `deviceEnv` 标志。这一点很关键：早期的用例只
 检查标志位，所以「browser 模式仍然发设备 env」这个 bug 是绿的。
+
+`TestLiveGatewayAntiMITMDataVerifies` 里的 `antiMITMAttackData` 是从真实网关抓的
+（未登录的 `authConfig` 响应，`enable=1`）。它的价值在于：如果密钥派生或签名重建
+有任何偏移，这两个校验会立刻失败——不必等一次完整登录。
 
 ## 复现方法
 
